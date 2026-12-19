@@ -1,0 +1,308 @@
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js';
+
+(() => {
+  const startButton = document.getElementById('btn-enter-ar');
+  const lobbyError = document.getElementById('lobby-err');
+  if (!startButton) return;
+
+  let renderer = null;
+  let session = null;
+  let hitTestSource = null;
+  let referenceSpace = null;
+  let viewerSpace = null;
+  let reticle = null;
+  let scene = null;
+  let camera = null;
+  let targets = [];
+  let lastHitMatrix = null;
+  let weaponModel = null;
+  let muzzleFlash = null;
+  let weaponGlowMaterial = null;
+  let onWeaponChange = null;
+  let onFireFlash = null;
+  const weaponColors = { rifle: 0x38bdf8, scatter: 0xfbbf24, carbine: 0x34d399, arc: 0xc084fc };
+  const raycaster = new THREE.Raycaster();
+  const center = new THREE.Vector2(0, 0);
+  const clock = new THREE.Clock();
+
+  function makeDrone() {
+    const root = new THREE.Group();
+    const shell = new THREE.Mesh(
+      new THREE.IcosahedronGeometry(0.105, 1),
+      new THREE.MeshStandardMaterial({ color: 0x102b42, metalness: 0.82, roughness: 0.25, emissive: 0x06364a })
+    );
+    root.add(shell);
+    const core = new THREE.Mesh(
+      new THREE.SphereGeometry(0.045, 16, 12),
+      new THREE.MeshBasicMaterial({ color: 0x22d3ee })
+    );
+    root.add(core);
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(0.17, 0.012, 8, 28),
+      new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0e7490, metalness: 0.6, roughness: 0.3 })
+    );
+    ring.rotation.x = Math.PI / 2;
+    root.add(ring);
+    for (let i = 0; i < 4; i++) {
+      const arm = new THREE.Mesh(
+        new THREE.BoxGeometry(0.24, 0.012, 0.018),
+        new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.7, roughness: 0.35 })
+      );
+      arm.rotation.y = (Math.PI / 4) * i;
+      root.add(arm);
+    }
+    const shield = new THREE.Mesh(
+      new THREE.SphereGeometry(0.205, 18, 12),
+      new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.12, wireframe: true })
+    );
+    root.add(shield);
+    root.userData.parts = { ring, core, shield };
+    return root;
+  }
+
+  function disposeTarget(target) {
+    target.traverse((object) => {
+      if (object.geometry) object.geometry.dispose();
+      if (object.material) {
+        const materials = Array.isArray(object.material) ? object.material : [object.material];
+        materials.forEach((material) => material.dispose());
+      }
+    });
+    scene.remove(target);
+  }
+
+  function placeTarget() {
+    if (!reticle?.visible || !lastHitMatrix) return;
+    const drone = makeDrone();
+    drone.matrix.fromArray(lastHitMatrix);
+    drone.matrix.decompose(drone.position, drone.quaternion, drone.scale);
+    drone.position.y += 0.22;
+    drone.userData.phase = Math.random() * Math.PI * 2;
+    scene.add(drone);
+    targets.push(drone);
+    if (targets.length > 8) disposeTarget(targets.shift());
+  }
+
+  function fireAtTarget() {
+    if (!session || !camera) return;
+    const activeCamera = renderer.xr.getCamera(camera);
+    activeCamera.updateMatrixWorld(true);
+    const origin = new THREE.Vector3();
+    const direction = new THREE.Vector3();
+    activeCamera.getWorldPosition(origin);
+    activeCamera.getWorldDirection(direction);
+    raycaster.set(origin, direction);
+    const hits = raycaster.intersectObjects(targets, true);
+    const projectileEnd = hits.length ? hits[0].point.clone() : origin.clone().add(direction.clone().multiplyScalar(3.5));
+    const projectileGeometry = new THREE.BufferGeometry().setFromPoints([origin, projectileEnd]);
+    const projectile = new THREE.Line(projectileGeometry, new THREE.LineBasicMaterial({ color: 0x67e8f9, transparent: true, opacity: 0.95 }));
+    scene.add(projectile);
+    setTimeout(() => {
+      scene?.remove(projectile);
+      projectile.geometry.dispose();
+      projectile.material.dispose();
+    }, 140);
+    if (!hits.length) return;
+    let root = hits[0].object;
+    while (root.parent && !targets.includes(root)) root = root.parent;
+    if (!targets.includes(root)) return;
+    const impact = new THREE.Mesh(
+      new THREE.SphereGeometry(0.09, 12, 8),
+      new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.85 })
+    );
+    impact.position.copy(hits[0].point);
+    scene.add(impact);
+    const targetIndex = targets.indexOf(root);
+    targets.splice(targetIndex, 1);
+    disposeTarget(root);
+    setTimeout(() => {
+      scene?.remove(impact);
+      impact.geometry.dispose();
+      impact.material.dispose();
+    }, 180);
+    window.dispatchEvent(new CustomEvent('lightwars:ar-target-hit'));
+  }
+
+  function buildWeaponModel() {
+    weaponModel = new THREE.Group();
+    weaponModel.position.set(0.23, -0.22, -0.48);
+    const dark = new THREE.MeshStandardMaterial({ color: 0x172536, metalness: 0.82, roughness: 0.28 });
+    const trim = new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.72, roughness: 0.32 });
+    const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.105, 0.34), dark);
+    weaponModel.add(receiver);
+    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.035, 0.34, 12), trim);
+    barrel.rotation.x = Math.PI / 2;
+    barrel.position.set(0, 0.012, -0.29);
+    weaponModel.add(barrel);
+    const grip = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.16, 0.09), dark);
+    grip.position.set(0.025, -0.11, 0.08);
+    grip.rotation.x = -0.18;
+    weaponModel.add(grip);
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.025, 0.16), trim);
+    rail.position.set(0, 0.065, -0.02);
+    weaponModel.add(rail);
+    const glowMaterial = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0e7490, emissiveIntensity: 1.8, metalness: 0.25, roughness: 0.2 });
+    const energyCell = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.045, 0.19), glowMaterial);
+    energyCell.position.set(0.095, 0, -0.035);
+    weaponModel.add(energyCell);
+    muzzleFlash = new THREE.Mesh(new THREE.SphereGeometry(0.075, 12, 8), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9 }));
+    muzzleFlash.position.set(0, 0.012, -0.48);
+    muzzleFlash.visible = false;
+    weaponModel.add(muzzleFlash);
+    return { glowMaterial };
+  }
+
+  function cleanup() {
+    if (onWeaponChange) window.removeEventListener('lightwars:weapon-change', onWeaponChange);
+    if (onFireFlash) window.removeEventListener('lightwars:fire', onFireFlash);
+    onWeaponChange = onFireFlash = null;
+    weaponGlowMaterial = null;
+    if (renderer) {
+      renderer.setAnimationLoop(null);
+      renderer.dispose();
+      renderer.domElement.remove();
+    }
+    targets.forEach(disposeTarget);
+    targets = [];
+    if (weaponModel) {
+      weaponModel.traverse((object) => {
+        if (object.geometry) object.geometry.dispose();
+        if (object.material) {
+          const materials = Array.isArray(object.material) ? object.material : [object.material];
+          materials.forEach((material) => material.dispose());
+        }
+      });
+    }
+    weaponModel = muzzleFlash = null;
+    scene = camera = renderer = reticle = null;
+    hitTestSource = referenceSpace = viewerSpace = null;
+    session = null;
+    lastHitMatrix = null;
+    document.body.classList.remove('xr-active');
+    window.dispatchEvent(new Event('lightwars:xr-end'));
+    startButton.textContent = 'Start Immersive AR (supported Android devices)';
+    startButton.disabled = false;
+  }
+
+  async function startAR() {
+    lobbyError.textContent = '';
+    if (!navigator.xr) throw new Error('WebXR is not available in this browser. Use camera and gyro fallback.');
+    const supported = await navigator.xr.isSessionSupported('immersive-ar');
+    if (!supported) throw new Error('Immersive AR is not supported on this device/browser. Use camera and gyro fallback.');
+
+    session = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['hit-test'],
+      optionalFeatures: ['dom-overlay', 'local-floor'],
+      domOverlay: { root: document.body },
+    });
+
+    scene = new THREE.Scene();
+    camera = new THREE.PerspectiveCamera();
+    scene.add(new THREE.HemisphereLight(0xdaf5ff, 0x102033, 1.6));
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.8);
+    keyLight.position.set(1, 3, 2);
+    scene.add(keyLight);
+    scene.add(camera);
+    const weapon = buildWeaponModel();
+    weaponGlowMaterial = weapon.glowMaterial;
+    camera.add(weaponModel);
+
+    renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.xr.enabled = true;
+    renderer.xr.setReferenceSpaceType('local');
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.domElement.id = 'webxr-canvas';
+    renderer.domElement.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;z-index:5;pointer-events:none';
+    document.body.appendChild(renderer.domElement);
+    document.body.classList.add('xr-active');
+    window.dispatchEvent(new Event('lightwars:xr-start'));
+
+    reticle = new THREE.Mesh(
+      new THREE.RingGeometry(0.075, 0.09, 32),
+      new THREE.MeshBasicMaterial({ color: 0x22d3ee, side: THREE.DoubleSide })
+    );
+    reticle.rotation.x = -Math.PI / 2;
+    reticle.matrixAutoUpdate = false;
+    reticle.visible = false;
+    scene.add(reticle);
+
+    await renderer.xr.setSession(session);
+    referenceSpace = await session.requestReferenceSpace('local');
+    viewerSpace = await session.requestReferenceSpace('viewer');
+    hitTestSource = await session.requestHitTestSource({ space: viewerSpace });
+    session.addEventListener('select', placeTarget);
+    session.addEventListener('end', cleanup, { once: true });
+
+    renderer.setAnimationLoop((time, frame) => {
+      const elapsed = clock.getElapsedTime();
+      if (camera) {
+        const xrCamera = renderer.xr.getCamera(camera);
+        const direction = new THREE.Vector3();
+        xrCamera.getWorldDirection(direction);
+        window.LightWarsSetAim?.(Math.atan2(direction.x, -direction.z), Math.asin(THREE.MathUtils.clamp(direction.y, -1, 1)));
+      }
+      if (frame && hitTestSource && referenceSpace) {
+        const results = frame.getHitTestResults(hitTestSource);
+        if (results.length) {
+          const pose = results[0].getPose(referenceSpace);
+          if (pose) {
+            lastHitMatrix = pose.transform.matrix;
+            reticle.visible = true;
+            reticle.matrix.fromArray(lastHitMatrix);
+          }
+        } else {
+          reticle.visible = false;
+          lastHitMatrix = null;
+        }
+      }
+      targets.forEach((target) => {
+        target.rotation.y += 0.012;
+        target.position.y += Math.sin(elapsed * 1.8 + target.userData.phase) * 0.0008;
+        const parts = target.userData.parts;
+        if (parts) {
+          parts.ring.rotation.z += 0.025;
+          parts.core.scale.setScalar(1 + Math.sin(elapsed * 4 + target.userData.phase) * 0.12);
+        }
+      });
+      renderer.render(scene, camera);
+    });
+    onWeaponChange = (event) => {
+      const color = weaponColors[event.detail?.gun] || weaponColors.rifle;
+      weaponGlowMaterial?.color.setHex(color);
+      weaponGlowMaterial?.emissive.setHex(color);
+    };
+    onFireFlash = () => {
+      if (muzzleFlash) {
+        muzzleFlash.visible = true;
+        setTimeout(() => { if (muzzleFlash) muzzleFlash.visible = false; }, 70);
+      }
+    };
+    window.addEventListener('lightwars:weapon-change', onWeaponChange);
+    window.addEventListener('lightwars:fire', onFireFlash);
+    startButton.textContent = 'Exit Immersive AR';
+    startButton.disabled = false;
+    window.LightWarsConnect?.();
+    document.getElementById('lobby').style.display = 'none';
+  }
+
+  startButton.addEventListener('click', async () => {
+    if (session) {
+      await session.end();
+      return;
+    }
+    startButton.disabled = true;
+    startButton.textContent = 'Starting AR…';
+    try {
+      await startAR();
+    } catch (error) {
+      lobbyError.textContent = error?.message || 'Could not start immersive AR.';
+      if (session) await session.end().catch(() => {});
+      cleanup();
+    }
+  });
+
+  window.addEventListener('lightwars:fire', fireAtTarget);
+  window.LightWarsXR = { end: () => session?.end(), placeTarget };
+})();

@@ -1,0 +1,35 @@
+CREATE TABLE IF NOT EXISTS players (
+  id BIGSERIAL PRIMARY KEY,
+  display_name VARCHAR(18) NOT NULL UNIQUE,
+  preferred_gun VARCHAR(16) NOT NULL DEFAULT 'rifle',
+  matches_played INTEGER NOT NULL DEFAULT 0 CHECK (matches_played >= 0),
+  wins INTEGER NOT NULL DEFAULT 0 CHECK (wins >= 0),
+  kills INTEGER NOT NULL DEFAULT 0 CHECK (kills >= 0),
+  deaths INTEGER NOT NULL DEFAULT 0 CHECK (deaths >= 0),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS matches (
+  id BIGSERIAL PRIMARY KEY,
+  room_code VARCHAR(6) NOT NULL,
+  game_mode VARCHAR(24) NOT NULL,
+  winning_team VARCHAR(8),
+  waves_cleared INTEGER NOT NULL DEFAULT 0,
+  duration_seconds INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_matches_created_at ON matches(created_at DESC);
+CREATE TABLE IF NOT EXISTS match_players (
+  id BIGSERIAL PRIMARY KEY,
+  match_id BIGINT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+  player_id BIGINT NOT NULL REFERENCES players(id),
+  team VARCHAR(8) NOT NULL,
+  score INTEGER NOT NULL DEFAULT 0,
+  kills INTEGER NOT NULL DEFAULT 0,
+  deaths INTEGER NOT NULL DEFAULT 0,
+  shots INTEGER NOT NULL DEFAULT 0,
+  hits INTEGER NOT NULL DEFAULT 0,
+  won BOOLEAN NOT NULL DEFAULT FALSE,
+  UNIQUE(match_id, player_id)
+);
+CREATE INDEX IF NOT EXISTS idx_match_players_player ON match_players(player_id);
