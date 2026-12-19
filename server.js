@@ -174,6 +174,66 @@ function getWorldAim(player) {
   return { yaw: player.spawnYaw + player.yaw, pitch: player.pitch };
 }
 
+// Server-side humanoid hit volumes. Coordinates are relative to the player's
+// feet; the phone hit volume is intentionally included as part of the target.
+function getPlayerHitVolumes(player) {
+  const facingYaw = player.spawnYaw + player.yaw;
+  const c = Math.cos(facingYaw);
+  const sn = Math.sin(facingYaw);
+  const localVolumes = [
+    { part: "head", x: 0, y: 1.42, z: 0, radius: 0.19 },
+    { part: "upper-body", x: 0, y: 1.04, z: 0, radius: 0.31 },
+    { part: "lower-body", x: 0, y: 0.66, z: 0, radius: 0.27 },
+    { part: "left-arm", x: -0.34, y: 0.91, z: 0, radius: 0.16 },
+    { part: "right-arm", x: 0.34, y: 0.91, z: 0, radius: 0.16 },
+    { part: "left-leg", x: -0.14, y: 0.3, z: 0, radius: 0.17 },
+    { part: "right-leg", x: 0.14, y: 0.3, z: 0, radius: 0.17 },
+    // Phone held in the player's right hand.
+    { part: "phone", x: 0.49, y: 0.96, z: -0.08, radius: 0.17 },
+  ];
+  return localVolumes.map((volume) => ({
+    ...volume,
+    worldX: player.x + volume.x * c - volume.z * sn,
+    worldY: player.y + volume.y,
+    worldZ: player.z + volume.x * sn + volume.z * c,
+  }));
+}
+
+function intersectAimWithPlayer(shooter, target, aim) {
+  const origin = { x: shooter.x, y: shooter.y + 1.35, z: shooter.z };
+  const cosPitch = Math.cos(aim.pitch);
+  const direction = {
+    x: Math.sin(aim.yaw) * cosPitch,
+    y: Math.sin(aim.pitch),
+    z: -Math.cos(aim.yaw) * cosPitch,
+  };
+  let nearest = null;
+  for (const volume of getPlayerHitVolumes(target)) {
+    const toCenter = {
+      x: volume.worldX - origin.x,
+      y: volume.worldY - origin.y,
+      z: volume.worldZ - origin.z,
+    };
+    const alongRay =
+      toCenter.x * direction.x +
+      toCenter.y * direction.y +
+      toCenter.z * direction.z;
+    if (alongRay <= 0 || alongRay > 100) continue;
+    const perpendicularSq =
+      toCenter.x * toCenter.x +
+      toCenter.y * toCenter.y +
+      toCenter.z * toCenter.z -
+      alongRay * alongRay;
+    if (
+      perpendicularSq <= volume.radius * volume.radius &&
+      (!nearest || alongRay < nearest.distance)
+    ) {
+      nearest = { distance: alongRay, part: volume.part };
+    }
+  }
+  return nearest;
+}
+
 function angleDiff(a, b) {
   let d = a - b;
   while (d > Math.PI) d -= Math.PI * 2;
@@ -812,30 +872,29 @@ wss.on("connection", (ws) => {
         return;
 
       let verifiedTarget = null;
+      let verifiedHit = null;
       let bestDistance = Infinity;
       const worldAim = getWorldAim(self);
       for (const [peerId, candidate] of room.players.entries()) {
         if (peerId === ws.clientId || !candidate.alive) continue;
         if (match.gameMode === "team-battle" && self.team === candidate.team)
           continue;
-        const dx = candidate.x - self.x;
-        const dy = candidate.y - self.y;
-        const dz = candidate.z - self.z;
-        const distance = Math.hypot(dx, dy, dz);
+        const distance = Math.hypot(
+          candidate.x - self.x,
+          candidate.y - self.y,
+          candidate.z - self.z
+        );
         if (
           distance > spec.maxRange ||
           distance < 0.1 ||
           distance >= bestDistance
         )
           continue;
-        const targetYaw = Math.atan2(dx, -dz);
-        const targetPitch = Math.atan2(dy, Math.hypot(dx, dz));
-        const yawError = Math.abs(angleDiff(targetYaw, worldAim.yaw));
-        const pitchError = Math.abs(targetPitch - worldAim.pitch);
-        const angularTolerance = Math.atan2(spec.hitRadius, distance) + 0.025;
-        if (Math.hypot(yawError, pitchError) <= angularTolerance) {
-          bestDistance = distance;
+        const hit = intersectAimWithPlayer(self, candidate, worldAim);
+        if (hit && hit.distance <= spec.maxRange) {
+          bestDistance = hit.distance;
           verifiedTarget = candidate;
+          verifiedHit = hit;
         }
       }
       if (!verifiedTarget) return;
@@ -899,6 +958,8 @@ wss.on("connection", (ws) => {
         gun,
         targetId: verifiedTarget.id,
         targetName: verifiedTarget.name,
+        hitPart: verifiedHit?.part || "body",
+        hitDistance: Number((verifiedHit?.distance || 0).toFixed(2)),
         damage,
         hp: verifiedTarget.hp,
         shield: verifiedTarget.shield,

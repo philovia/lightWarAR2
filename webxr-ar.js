@@ -206,6 +206,66 @@ import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.m
     right.position.x = 0.25;
     right.rotation.z = 0.12;
     root.add(right);
+
+    // Legs complete the full-body target silhouette.
+    const legGeometry = new THREE.CylinderGeometry(0.065, 0.085, 0.58, 8);
+    const leftLeg = new THREE.Mesh(legGeometry, dark);
+    leftLeg.position.set(-0.14, 0.3, 0);
+    root.add(leftLeg);
+    const rightLeg = new THREE.Mesh(legGeometry, dark);
+    rightLeg.position.set(0.14, 0.3, 0);
+    root.add(rightLeg);
+
+    // A visible smartphone held in the right hand; the server has a matching
+    // independent phone hit volume, so shots to this prop also damage the player.
+    const phone = new THREE.Group();
+    phone.position.set(0.43, 0.96, -0.08);
+    phone.rotation.z = -0.12;
+    const phoneCase = new THREE.Mesh(
+      new THREE.BoxGeometry(0.13, 0.22, 0.035),
+      new THREE.MeshStandardMaterial({
+        color: 0x020617,
+        metalness: 0.55,
+        roughness: 0.3,
+      })
+    );
+    phone.add(phoneCase);
+    const phoneScreen = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.105, 0.185),
+      new THREE.MeshBasicMaterial({
+        color: teamColor,
+        transparent: true,
+        opacity: 0.95,
+        side: THREE.DoubleSide,
+      })
+    );
+    phoneScreen.position.z = 0.019;
+    phone.add(phoneScreen);
+    const phoneGlow = new THREE.Mesh(
+      new THREE.BoxGeometry(0.17, 0.26, 0.012),
+      new THREE.MeshBasicMaterial({
+        color: teamColor,
+        transparent: true,
+        opacity: 0.2,
+      })
+    );
+    phoneGlow.position.z = -0.022;
+    phone.add(phoneGlow);
+    root.add(phone);
+
+    const hitFlash = new THREE.Mesh(
+      new THREE.SphereGeometry(0.48, 12, 10),
+      new THREE.MeshBasicMaterial({
+        color: 0xff334f,
+        transparent: true,
+        opacity: 0.72,
+        wireframe: true,
+      })
+    );
+    hitFlash.position.y = 0.92;
+    hitFlash.visible = false;
+    root.add(hitFlash);
+
     const ring = new THREE.Mesh(
       new THREE.TorusGeometry(0.29, 0.012, 6, 24),
       glow
@@ -252,6 +312,9 @@ import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.m
       labelTexture,
       teamColor,
       playerId: player.id,
+      hitFlash,
+      lastHp: Number(player.hp ?? 100),
+      hitAt: 0,
     };
     return root;
   }
@@ -302,7 +365,10 @@ import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.m
       const targetZ = -Math.cos(relativeYaw) * distance;
       model.position.x += (targetX - model.position.x) * 0.22;
       model.position.z += (targetZ - model.position.z) * 0.22;
-      model.position.y += (dy + 0 - model.position.y) * 0.22;
+      const isAlive = peer.alive !== false;
+      const targetY = dy + (isAlive ? 0 : -0.58);
+      model.position.y += (targetY - model.position.y) * 0.22;
+      model.rotation.z += ((isAlive ? 0 : 1.28) - model.rotation.z) * 0.18;
       const desiredYaw =
         Number(peer.aimYaw ?? peer.spawnYaw ?? 0) -
         Number(battlefield.spawnYaw || 0);
@@ -311,8 +377,17 @@ import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.m
         Math.cos(desiredYaw - model.rotation.y)
       );
       model.rotation.y += yawDelta * 0.22;
-      model.visible = peer.alive !== false;
+      // Keep eliminated opponents visible as fallen holograms until respawn.
+      model.visible = true;
       const hp = Math.max(0, Math.min(100, Number(peer.hp ?? 100)));
+      if (hp < model.userData.lastHp) model.userData.hitAt = performance.now();
+      model.userData.lastHp = hp;
+      const hitAge = performance.now() - model.userData.hitAt;
+      model.userData.hitFlash.visible = hitAge < 260 && isAlive;
+      model.userData.hitFlash.material.opacity = Math.max(
+        0,
+        0.72 * (1 - hitAge / 260)
+      );
       model.userData.bar.scale.x = hp / 100;
       model.userData.bar.position.x = -0.29 * (1 - hp / 100);
       model.userData.bar.material.color.setHex(

@@ -119,3 +119,11 @@ Manual checks:
 10. Verify `/health`, `/api/leaderboard`, database migration status, and Railway logs.
 
 Syntax checks are not a substitute for two-device gameplay, WebXR, database, or production load testing. Those tests have not been performed in this delivery environment.
+
+## Full-body PvP hit detection
+
+PvP shots are now resolved on the server against multiple humanoid hit volumes rather than a single player-center point. Valid hit areas include the head, upper/lower body, both arms, both legs, and the smartphone held in the right hand. The nearest intersected hit volume within the selected weapon's maximum range receives the weapon's normal server-authoritative damage. Team Battle still rejects friendly-fire targets.
+
+The WebXR hologram now includes legs and a visible phone prop. A confirmed hit briefly flashes the opponent hologram; an eliminated opponent remains visible and falls into a downed pose until respawn. The Canvas fallback also draws the held-phone prop. Hit notifications identify the struck body area and HP damage.
+
+This is virtual hit-volume collision, not physical-body recognition or camera-based real-world tracking.

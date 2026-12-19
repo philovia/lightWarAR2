@@ -1061,16 +1061,29 @@
                 }
                 hitFlash.style.opacity = "1";
                 setTimeout(() => (hitFlash.style.opacity = "0"), 140);
-                if (msg.eliminated)
-                  pushFeed(`Eliminated by ${msg.shooterName}`);
+                pushFeed(
+                  msg.eliminated
+                    ? `You were eliminated by ${msg.shooterName}`
+                    : `Hit by ${msg.shooterName} · -${msg.damage} HP`
+                );
               }
               if (msg.shooterId === state.id) {
                 state.score = msg.score;
                 state.kills = msg.kills;
+                const hitLabel =
+                  msg.hitPart === "phone"
+                    ? "phone"
+                    : msg.hitPart === "head"
+                    ? "head"
+                    : msg.hitPart === "left-leg" || msg.hitPart === "right-leg"
+                    ? "leg"
+                    : msg.hitPart === "left-arm" || msg.hitPart === "right-arm"
+                    ? "arm"
+                    : "body";
                 pushFeed(
                   msg.eliminated
-                    ? `Eliminated ${msg.targetName}!`
-                    : `Hit ${msg.targetName}`
+                    ? `ELIMINATED ${msg.targetName}!`
+                    : `Hit ${msg.targetName}'s ${hitLabel} · -${msg.damage} HP`
                 );
               }
               const peer = state.peers.get(msg.targetId);
@@ -1619,6 +1632,25 @@
             ctx.ellipse(p.x, p.y, r * 0.62, r * 1.35, 0, 0, Math.PI * 2);
             ctx.fill();
             ctx.stroke();
+
+            // Holographic phone prop in the opponent's right hand. The server
+            // treats this phone as a valid hit area just like the body.
+            ctx.save();
+            ctx.strokeStyle = teamColor;
+            ctx.lineWidth = Math.max(2, r * 0.09);
+            ctx.beginPath();
+            ctx.moveTo(p.x + r * 0.36, p.y + r * 0.1);
+            ctx.lineTo(p.x + r * 0.62, p.y + r * 0.28);
+            ctx.stroke();
+            ctx.fillStyle = "#020617";
+            ctx.strokeStyle = teamColor;
+            ctx.lineWidth = 1.5;
+            ctx.fillRect(p.x + r * 0.55, p.y + r * 0.18, r * 0.2, r * 0.34);
+            ctx.strokeRect(p.x + r * 0.55, p.y + r * 0.18, r * 0.2, r * 0.34);
+            ctx.fillStyle = teamColor;
+            ctx.fillRect(p.x + r * 0.58, p.y + r * 0.22, r * 0.14, r * 0.25);
+            ctx.restore();
+
             ctx.fillStyle = "#f8fafc";
             ctx.font = "700 12px Inter, sans-serif";
             ctx.textAlign = "center";
