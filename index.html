@@ -307,10 +307,28 @@
         display: flex;
       }
       body.xr-active #camera-video,
-      body.xr-active #ar-canvas { display: none; }
-      body.xr-active #reticle { opacity: 0.35; }
-      #btn-exit-ar { display:none; position:fixed; top:max(10px,env(safe-area-inset-top)); right:12px; z-index:45; padding:9px 12px; border:1px solid rgba(34,211,238,.65); border-radius:10px; background:rgba(5,9,20,.82); color:#e0f2fe; font-weight:800; }
-      body.xr-active #btn-exit-ar { display:block; }
+      body.xr-active #ar-canvas {
+        display: none;
+      }
+      body.xr-active #reticle {
+        opacity: 0.35;
+      }
+      #btn-exit-ar {
+        display: none;
+        position: fixed;
+        top: max(10px, env(safe-area-inset-top));
+        right: 12px;
+        z-index: 45;
+        padding: 9px 12px;
+        border: 1px solid rgba(34, 211, 238, 0.65);
+        border-radius: 10px;
+        background: rgba(5, 9, 20, 0.82);
+        color: #e0f2fe;
+        font-weight: 800;
+      }
+      body.xr-active #btn-exit-ar {
+        display: block;
+      }
       .rotate-icon {
         width: 68px;
         height: 44px;
@@ -370,6 +388,8 @@
           <span>AMMO <strong id="hud-ammo">12/12</strong></span>
           <span>SCORE <strong id="hud-score">0</strong></span>
           <span>KILLS <strong id="hud-kills">0</strong></span>
+          <span>DEATHS <strong id="hud-deaths">0</strong></span>
+          <span id="hud-alive">ALIVE</span>
         </div>
       </div>
       <div class="row pill">
@@ -448,6 +468,7 @@
               <option value="team-battle">Team Battle</option>
               <option value="solo-training">Solo Training</option>
               <option value="survival">Survival</option>
+              <option value="last-player-standing">Last Player Standing</option>
             </select>
           </div>
           <div>
@@ -460,7 +481,7 @@
             </select>
           </div>
         </div>
-        <div id="team-choice-wrap" style="display:none">
+        <div id="team-choice-wrap" style="display: none">
           <label for="sel-team">Team</label>
           <select id="sel-team">
             <option value="ALPHA">ALPHA</option>
@@ -474,10 +495,23 @@
         <button id="btn-join" class="primary" type="button">
           Enable Camera & Join Room
         </button>
-        <button id="btn-enter-ar" class="primary" type="button" style="margin-top:8px;background:linear-gradient(90deg,#a78bfa,#22d3ee)">
+        <button
+          id="btn-enter-ar"
+          class="primary"
+          type="button"
+          style="
+            margin-top: 8px;
+            background: linear-gradient(90deg, #a78bfa, #22d3ee);
+          "
+        >
           Start Immersive AR (supported Android devices)
         </button>
-        <p class="muted" style="margin-top:8px">Immersive AR requires a WebXR-compatible browser and device. Camera, gyro and touch fallback remain available.</p>
+        <p class="muted" style="margin-top: 8px">
+          Immersive AR requires a WebXR-compatible browser and device. Camera,
+          gyro and touch fallback remain available. After joining, face the
+          virtual battlefield center and tap Recenter to calibrate your shared
+          heading.
+        </p>
         <div id="lobby-err" class="err"></div>
       </div>
     </div>
@@ -583,9 +617,14 @@
           shield: false,
           score: 0,
           kills: 0,
+          deaths: 0,
+          alive: true,
           yaw: 0,
           pitch: 0,
-          yawOffset: 0,
+          yawOffset: null,
+          lastAlpha: null,
+          spawnYaw: 0,
+          position: { x: 0, y: 0, z: 0 },
           isLandscape: true,
           lastShotAt: 0,
           kick: 0,
@@ -811,7 +850,11 @@
         function setGun(key, silent = false) {
           const spec = GUNS[key] || GUNS.rifle;
           state.gun = spec.key;
-          window.dispatchEvent(new CustomEvent("lightwars:weapon-change", { detail: { gun: spec.key } }));
+          window.dispatchEvent(
+            new CustomEvent("lightwars:weapon-change", {
+              detail: { gun: spec.key },
+            })
+          );
           state.maxAmmo = spec.mag;
           state.ammo = spec.mag;
           state.reloading = false;
@@ -872,6 +915,10 @@
             : `${state.ammo}/${state.maxAmmo}`;
           document.getElementById("hud-score").textContent = state.score;
           document.getElementById("hud-kills").textContent = state.kills;
+          document.getElementById("hud-deaths").textContent = state.deaths;
+          const aliveEl = document.getElementById("hud-alive");
+          aliveEl.textContent = state.alive ? "ALIVE" : "ELIMINATED";
+          aliveEl.style.color = state.alive ? "#34d399" : "#fb7185";
         }
 
         function setNetStatus(online, text) {
@@ -908,8 +955,11 @@
             videoEl.srcObject = stream;
           }
 
-          if (typeof window.DeviceOrientationEvent !== "undefined" &&
-              typeof window.DeviceOrientationEvent.requestPermission === "function") {
+          if (
+            typeof window.DeviceOrientationEvent !== "undefined" &&
+            typeof window.DeviceOrientationEvent.requestPermission ===
+              "function"
+          ) {
             const res = await window.DeviceOrientationEvent.requestPermission();
             if (res !== "granted") {
               throw new Error("Gyro denied; touch-drag aim is still active.");
@@ -921,6 +971,8 @@
           "deviceorientation",
           (e) => {
             if (!state.isLandscape || e.alpha == null || e.beta == null) return;
+            state.lastAlpha = e.alpha;
+            if (state.yawOffset == null) state.yawOffset = e.alpha;
             state.yaw = ((e.alpha - state.yawOffset) * Math.PI) / 180;
             state.pitch = Math.max(
               -0.7,
@@ -968,11 +1020,16 @@
             if (msg.type === "joined") {
               state.id = msg.id;
               state.hostId = msg.hostId;
+              state.spawnYaw = Number(msg.player?.spawnYaw) || 0;
+              state.position = msg.player?.position || state.position;
+              state.alive = msg.player?.alive !== false;
+              state.deaths = 0;
               state.peers.clear();
               (msg.peers || []).forEach((p) => state.peers.set(p.id, p));
               if (msg.match) {
                 state.gameMode = msg.match.gameMode || state.gameMode;
-                if (Array.isArray(msg.match.aiTargets)) state.drones = msg.match.aiTargets;
+                if (Array.isArray(msg.match.aiTargets))
+                  state.drones = msg.match.aiTargets;
               }
               updateHud();
             } else if (msg.type === "peer_joined") {
@@ -983,8 +1040,12 @@
               state.peers.delete(msg.id);
               state.hostId = msg.hostId || state.hostId;
               updateHud();
-            } else if (msg.type === "STATE") {
-              const p = msg.player;
+            } else if (
+              msg.type === "STATE" ||
+              msg.type === "PLAYER_STATE" ||
+              msg.type === "PLAYER_POSITION"
+            ) {
+              const p = msg.player || msg;
               if (!p || p.id === state.id) return;
               state.peers.set(p.id, { ...(state.peers.get(p.id) || {}), ...p });
             } else if (msg.type === "shot") {
@@ -994,6 +1055,10 @@
               if (msg.targetId === state.id) {
                 state.hp = msg.hp;
                 state.shield = msg.shield;
+                if (msg.eliminated) {
+                  state.alive = false;
+                  state.deaths += 1;
+                }
                 hitFlash.style.opacity = "1";
                 setTimeout(() => (hitFlash.style.opacity = "0"), 140);
                 if (msg.eliminated)
@@ -1012,6 +1077,35 @@
               if (peer) {
                 peer.hp = msg.hp;
                 peer.shield = msg.shield;
+                if (msg.eliminated) peer.alive = false;
+              }
+              updateHud();
+            } else if (msg.type === "PLAYER_ELIMINATED") {
+              const peer = state.peers.get(msg.playerId);
+              if (peer) peer.alive = false;
+              if (msg.playerId === state.id) state.alive = false;
+              pushFeed(`${msg.byName || "Opponent"} eliminated a player`);
+              updateHud();
+            } else if (msg.type === "PLAYER_RESPAWNED") {
+              const player = msg.player || {};
+              if (player.id === state.id) {
+                state.alive = true;
+                state.hp = player.hp || 100;
+                state.shield = false;
+                pushFeed("Respawned — re-enter combat");
+              } else if (state.peers.has(player.id)) {
+                Object.assign(state.peers.get(player.id), player);
+              }
+              updateHud();
+            } else if (msg.type === "match_end") {
+              const winner = msg.roster?.find((p) => p.id === state.id)?.won;
+              pushFeed(winner ? "MATCH VICTORY" : "MATCH FINISHED");
+              if (Array.isArray(msg.roster)) {
+                const me = msg.roster.find((p) => p.id === state.id);
+                if (me) {
+                  state.kills = me.kills || state.kills;
+                  state.deaths = me.deaths || state.deaths;
+                }
               }
               updateHud();
             } else if (msg.type === "ai_hit") {
@@ -1020,7 +1114,9 @@
                 state.kills = Number(msg.kills) || state.kills;
               }
               if (Array.isArray(msg.aiTargets)) state.drones = msg.aiTargets;
-              pushFeed(msg.destroyed ? "Training target destroyed" : "Target hit");
+              pushFeed(
+                msg.destroyed ? "Training target destroyed" : "Target hit"
+              );
               updateHud();
             } else if (msg.type === "mode_state") {
               state.gameMode = msg.gameMode || state.gameMode;
@@ -1030,7 +1126,11 @@
                 state.hp = msg.hp;
                 hitFlash.style.opacity = "1";
                 setTimeout(() => (hitFlash.style.opacity = "0"), 180);
-                pushFeed(msg.eliminated ? `Downed by wave ${msg.wave}` : `Survival damage: ${msg.damage}`);
+                pushFeed(
+                  msg.eliminated
+                    ? `Downed by wave ${msg.wave}`
+                    : `Survival damage: ${msg.damage}`
+                );
                 updateHud();
               }
             } else if (msg.type === "error") {
@@ -1098,7 +1198,11 @@
         }
 
         function fire() {
-          if (!state.isLandscape) return;
+          if (!state.isLandscape || !state.alive) {
+            if (!state.alive)
+              pushFeed("You are eliminated — waiting to respawn");
+            return;
+          }
           const spec = GUNS[state.gun] || GUNS.rifle;
           const now = performance.now();
           if (now - state.lastShotAt < spec.cooldownMs) return;
@@ -1112,13 +1216,18 @@
 
           playRealGunSound(spec.key);
           spawnTracerBurst(spec.key, state.yaw, state.pitch, false);
-          window.dispatchEvent(new CustomEvent("lightwars:fire", { detail: { gun: spec.key } }));
+          window.dispatchEvent(
+            new CustomEvent("lightwars:fire", { detail: { gun: spec.key } })
+          );
           updateHud();
 
           let bestTarget = null;
           let bestDist = spec.hitRadius + 0.12;
           for (const d of state.drones) {
-            const dist = Math.hypot(angleDiff(d.yaw, state.yaw), d.pitch - state.pitch);
+            const dist = Math.hypot(
+              angleDiff(d.yaw, state.yaw),
+              d.pitch - state.pitch
+            );
             if (dist < bestDist) {
               bestDist = dist;
               bestTarget = d.id;
@@ -1173,8 +1282,9 @@
         document
           .getElementById("btn-recenter")
           .addEventListener("click", () => {
-            state.yawOffset += (state.yaw * 180) / Math.PI;
-            pushFeed("Aim recentered");
+            if (state.lastAlpha != null) state.yawOffset = state.lastAlpha;
+            state.yaw = 0;
+            pushFeed("Shared heading calibrated — face the battlefield center");
           });
         document.getElementById("btn-lobby").addEventListener("click", () => {
           lobbyEl.style.display = "flex";
@@ -1209,9 +1319,10 @@
               "LASR"
             ).slice(0, 6);
             state.gameMode = document.getElementById("sel-mode").value;
-            state.team = state.gameMode === "team-battle"
-              ? document.getElementById("sel-team").value
-              : "FFA";
+            state.team =
+              state.gameMode === "team-battle"
+                ? document.getElementById("sel-team").value
+                : "FFA";
             setGun(selGunEl.value, true);
             try {
               await initTracking();
@@ -1226,17 +1337,39 @@
 
         window.LightWarsSetAim = (yaw, pitch) => {
           if (Number.isFinite(yaw)) state.yaw = yaw;
-          if (Number.isFinite(pitch)) state.pitch = Math.max(-1.2, Math.min(1.2, pitch));
+          if (Number.isFinite(pitch))
+            state.pitch = Math.max(-1.2, Math.min(1.2, pitch));
         };
-        window.addEventListener("lightwars:xr-start", () => { state.xrActive = true; });
-        window.addEventListener("lightwars:xr-end", () => { state.xrActive = false; });
-        document.getElementById("btn-exit-ar").addEventListener("click", () => window.LightWarsXR?.end());
+        window.LightWarsGetBattlefield = () => ({
+          id: state.id,
+          position: state.position,
+          spawnYaw: state.spawnYaw,
+          yaw: state.yaw,
+          pitch: state.pitch,
+          peers: Array.from(state.peers.values()),
+        });
+        window.addEventListener("lightwars:xr-start", () => {
+          state.xrActive = true;
+        });
+        window.addEventListener("lightwars:xr-end", () => {
+          state.xrActive = false;
+        });
+        document
+          .getElementById("btn-exit-ar")
+          .addEventListener("click", () => window.LightWarsXR?.end());
 
         window.LightWarsConnect = () => {
-          state.name = document.getElementById("inp-name").value.trim() || "Ranger1";
-          state.room = (document.getElementById("inp-room").value.trim().toUpperCase() || "LASR").slice(0, 6);
+          state.name =
+            document.getElementById("inp-name").value.trim() || "Ranger1";
+          state.room = (
+            document.getElementById("inp-room").value.trim().toUpperCase() ||
+            "LASR"
+          ).slice(0, 6);
           state.gameMode = document.getElementById("sel-mode").value;
-          state.team = state.gameMode === "team-battle" ? document.getElementById("sel-team").value : "FFA";
+          state.team =
+            state.gameMode === "team-battle"
+              ? document.getElementById("sel-team").value
+              : "FFA";
           state.mode = "webxr-ar";
           setGun(selGunEl.value, true);
           connectRelay();
@@ -1247,7 +1380,8 @@
         const gameModeSelect = document.getElementById("sel-mode");
         const teamChoiceWrap = document.getElementById("team-choice-wrap");
         gameModeSelect.addEventListener("change", () => {
-          teamChoiceWrap.style.display = gameModeSelect.value === "team-battle" ? "block" : "none";
+          teamChoiceWrap.style.display =
+            gameModeSelect.value === "team-battle" ? "block" : "none";
         });
 
         function project3D(yawRel, pitchRel, z, cx, cy) {
@@ -1390,9 +1524,26 @@
 
         function loop(now) {
           if (state.xrActive) {
-            if (ws && ws.readyState === WebSocket.OPEN && now - lastAimSent > 80) {
+            if (
+              ws &&
+              ws.readyState === WebSocket.OPEN &&
+              now - lastAimSent > 80
+            ) {
               lastAimSent = now;
-              ws.send(JSON.stringify({ type: "state", player: { yaw: state.yaw, pitch: state.pitch, shield: state.shield, team: state.team, mode: state.mode, gun: state.gun } }));
+              ws.send(
+                JSON.stringify({
+                  type: "state",
+                  player: {
+                    yaw: state.yaw,
+                    pitch: state.pitch,
+                    shield: state.shield,
+                    team: state.team,
+                    mode: state.mode,
+                    gun: state.gun,
+                    tracking: state.xrActive ? "webxr-ar" : state.mode,
+                  },
+                })
+              );
             }
             requestAnimationFrame(loop);
             return;
@@ -1424,25 +1575,70 @@
           }
 
           for (const peer of state.peers.values()) {
+            const peerPos = peer.position || { x: 0, y: 0, z: -3.6 };
+            const dx = Number(peerPos.x || 0) - Number(state.position.x || 0);
+            const dy = Number(peerPos.y || 0) - Number(state.position.y || 0);
+            const dz = Number(peerPos.z || 0) - Number(state.position.z || 0);
+            const distance = Math.hypot(dx, dy, dz);
+            const bearing = Math.atan2(dx, -dz);
+            const cameraWorldYaw = state.spawnYaw + state.yaw;
+            const relativeYaw = angleDiff(bearing, cameraWorldYaw);
+            const targetPitch = Math.atan2(dy, Math.hypot(dx, dz));
             const p = project3D(
-              angleDiff(peer.yaw || 0, state.yaw),
-              (peer.pitch || 0) - state.pitch,
-              3.6,
+              relativeYaw,
+              targetPitch - state.pitch,
+              Math.max(0.5, distance),
               cx,
               cy
             );
-            const r = Math.max(20, Math.min(54, p.scale * 0.095));
-            ctx.fillStyle = "rgba(251, 113, 133, 0.2)";
-            ctx.strokeStyle = peer.shield ? "#38bdf8" : "#fb7185";
+            if (
+              distance < 0.2 ||
+              Math.abs(relativeYaw) > 1.35 ||
+              p.y < -80 ||
+              p.y > innerHeight + 80
+            )
+              continue;
+            const r = Math.max(18, Math.min(54, p.scale * 0.095));
+            const teamColor =
+              peer.team === "ALPHA"
+                ? "#38bdf8"
+                : peer.team === "BRAVO"
+                ? "#fb7185"
+                : "#a78bfa";
+            ctx.globalAlpha = peer.alive === false ? 0.35 : 1;
+            ctx.fillStyle =
+              peer.alive === false ? "rgba(148,163,184,.12)" : `${teamColor}33`;
+            ctx.strokeStyle =
+              peer.alive === false
+                ? "#64748b"
+                : peer.shield
+                ? "#38bdf8"
+                : teamColor;
             ctx.lineWidth = 3;
             ctx.beginPath();
-            ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+            ctx.ellipse(p.x, p.y, r * 0.62, r * 1.35, 0, 0, Math.PI * 2);
             ctx.fill();
             ctx.stroke();
             ctx.fillStyle = "#f8fafc";
             ctx.font = "700 12px Inter, sans-serif";
             ctx.textAlign = "center";
-            ctx.fillText(`${peer.name} (${peer.hp})`, p.x, p.y - r - 8);
+            ctx.fillText(
+              `${peer.name} · ${
+                peer.alive === false ? "OUT" : `${peer.hp ?? 100} HP`
+              }`,
+              p.x,
+              p.y - r * 1.55 - 8
+            );
+            ctx.fillStyle = "rgba(15,23,42,.9)";
+            ctx.fillRect(p.x - r * 0.65, p.y + r * 1.45, r * 1.3, 5);
+            ctx.fillStyle = peer.alive === false ? "#64748b" : "#34d399";
+            ctx.fillRect(
+              p.x - r * 0.65,
+              p.y + r * 1.45,
+              r * 1.3 * Math.max(0, Math.min(1, (peer.hp ?? 100) / 100)),
+              5
+            );
+            ctx.globalAlpha = 1;
           }
 
           for (let i = state.projectiles.length - 1; i >= 0; i--) {
@@ -1505,6 +1701,7 @@
                   team: state.team,
                   mode: state.mode,
                   gun: state.gun,
+                  tracking: state.xrActive ? "webxr-ar" : state.mode,
                 },
               })
             );

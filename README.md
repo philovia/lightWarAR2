@@ -1,108 +1,121 @@
-# Light Wars AR — Existing Railway Project Upgrade
+# Light Wars AR — Multiplayer Human PvP Upgrade
 
-This is an incremental upgrade of the supplied Express + native `ws` project. It keeps the existing single-page Vanilla JS client and its Canvas renderer as the compatibility path; it does not replace the Railway service or the WebSocket protocol.
+This is an incremental upgrade of the supplied Express + native `ws` application. It keeps the existing single-page Vanilla JavaScript client, Canvas fallback renderer, WebXR module, PostgreSQL adapter, and Railway deployment model.
 
-## Existing functionality retained
+## What this version implements
 
-- Express HTTP server and native WebSocket (`ws`) transport.
-- `/health` endpoint, `PORT` environment variable, `0.0.0.0` binding, Nixpacks, and `npm start`.
-- 200-room and 6-player defaults (configurable through environment variables).
-- Existing lobby, landscape gate, camera video, gyro permission request, touch-drag aiming, recenter, and mobile HUD.
-- Blaster Rifle, Heavy Scatter, Rapid Carbine, and Arc Pulse configuration, reload, recoil, synthesized audio, muzzle flashes, and tracer rendering.
-- Room join/leave, host handover, peer synchronization, cooldown enforcement, and server-calculated damage/score.
+### Multiplayer and combat
 
-## What changed
+- Keeps the existing room join/leave flow, host handover, room isolation, roster broadcasts, and native WebSocket transport.
+- Assigns each player a server-owned spawn slot in a room-local virtual battlefield (default radius: 4 virtual metres).
+- Each spawn faces the battlefield center. Players should physically point their phone toward the center when joining and use **Recenter** to calibrate their local heading.
+- Synchronizes each player's position, spawn heading, aim, HP, shield, weapon, and alive state.
+- Resolves human PvP shots on the server using the shooter's accepted aim, the server-owned player positions, range, team rules, and a 3D angular hit-volume test. Client-supplied target IDs are not accepted as proof of a hit.
+- Keeps server-authoritative cooldowns, damage, shield interaction, kills, score, elimination, respawn, and match-end decisions.
+- Adds **Last Player Standing**. Eliminated players cannot shoot and do not respawn in this mode.
+- Free For All and Team Battle use a configurable respawn delay (default 3.5 seconds). Team Battle blocks friendly fire.
+- Sends the new `PLAYER_STATE` event while retaining the legacy `STATE` event for compatibility.
 
-### 1. WebXR / Three.js module
+### Frontend and AR
 
-`webxr-ar.js` adds a real `immersive-ar` session request, hit-test source, surface reticle, procedural 3D drone placement, animated shields, raycast firing at locally placed practice drones, and session cleanup. It is loaded as a separate ES module and uses Three.js from jsDelivr. The existing Canvas renderer remains the fallback for browsers without immersive WebXR. During an active XR session, the Canvas draw loop is paused while WebSocket aim updates continue.
+- Preserves the original lobby, camera feed, landscape gate, Canvas weapon renderer, weapon selector, controls, sounds, tracer effects, and touch aiming.
+- Adds deaths/alive status and Last Player Standing selection.
+- Renders opponents in the Canvas fallback using their synchronized virtual positions, callsigns, team color, health, shield, and alive state.
+- Adds lightweight procedural humanoid holograms and health bars to the WebXR scene.
+- Keeps practice drones as local practice targets. A local drone hit is not treated as a PvP hit; the server independently resolves human-player combat.
+- Uses a first-orientation calibration baseline. For consistent shared headings, players must face the battlefield center before tapping Recenter.
 
-WebXR hit-test support depends on the browser/device (typically supported Android Chrome devices with ARCore). iOS devices continue to use the existing camera/gyro/touch fallback. The AR practice drones are currently local visual targets; they are not yet authoritative, shared world-anchored targets across multiple players.
+### PostgreSQL
 
-### 2. Game mode selection
+- Preserves the existing player, match, and match-player tables and leaderboard behavior.
+- Adds migration `002_pvp_stats.sql` for the player `losses` counter.
+- Keeps match-result persistence transactional. Aim and position updates are not written to PostgreSQL.
 
-The lobby now selects `Free For All`, `Team Battle`, `Solo Training`, or `Survival` and sends the selected mode separately from the team. Team selection is shown only for Team Battle. The server already had mode state and AI target-wave foundations; this upgrade connects the lobby selection to those server modes. Survival mode now periodically applies server-side AI damage and broadcasts survival damage events. Solo Training and Survival AI target hits are resolved on the server using server-side target health and weapon damage.
+## Important spatial limitations
 
-### 3. Multiplayer hardening
+This is a **shared virtual battlefield**, not shared physical-world AR tracking.
 
-- Room capacity and room-count limits are configurable while preserving the original defaults.
-- Basic per-connection message-rate limiting and state-update throttling were added.
-- Client-reported shot direction is checked against the last accepted server aim state before hit evaluation.
-- Server remains authoritative for cooldown, AI target health, player damage, kills, and score.
+- The server assigns fixed virtual spawn positions. This version does not track real-world walking, GPS positions, body pose, or physical room geometry.
+- Device orientation is calibrated relative to the player's spawn-facing direction. The calibration assumes the player points the phone toward the center; compass drift and device-specific sensor behavior can still affect aiming.
+- WebXR renders the virtual opponents relative to the local AR reference space. It does not create a shared AR anchor across separate phones.
+- Physical-world occlusion and line-of-sight are not implemented. A 3D virtual hit-volume/range test is not proof that a real object does not block the shot.
+- The current fixed spawn slots are intended as the first multiplayer spatial model. Server-authoritative movement, shared AR anchors, and spatial relocalization require a separate implementation and device testing.
+- Callsigns are not authenticated identities. This is not a complete anti-cheat system.
 
-This is not a complete anti-cheat solution. Aim is still client-originated, and the current game represents player positions as angular aim coordinates rather than world-space positions. True range and line-of-sight checks require a server-authoritative world-space movement/position model, which the original protocol does not contain.
+Do not describe the game as physically tracking players or as production-certified until those capabilities have been implemented and tested.
 
-### 4. PostgreSQL persistence
-
-- `db.js` adds optional PostgreSQL support using `DATABASE_URL` and `pg`.
-- `migrations/001_initial.sql` creates player profile/statistics, match, and match-player tables.
-- Match persistence uses a transaction. The leaderboard endpoint returns an empty list when the database is not configured.
-- If PostgreSQL is unavailable during startup, the game server still starts in non-persistent mode.
-
-Player identity is currently based on a sanitized display name/callsign. There is no account authentication, secure identity provider, achievements engine, or account recovery flow in this upgrade. Do not treat callsigns as verified identities.
-
-## Files
+## Project layout
 
 ```text
-index.html                 Existing client, updated mode selection and AR controls
-webxr-ar.js                Three.js WebXR session, hit test, 3D practice drones
-server.js                  Existing Express/ws server, updated validation and modes
-db.js                      Optional PostgreSQL adapter
-migrations/001_initial.sql PostgreSQL schema migration
-package.json               Adds pg dependency and syntax-check script
-railway.json               Preserved Nixpacks/npm start/health check settings
-.env.example               Environment variable template
-README.md                  This guide
+index.html
+server.js
+webxr-ar.js
+db.js
+migrations/
+  001_initial.sql
+  002_pvp_stats.sql
+package.json
+railway.json
+.env.example
+README.md
 ```
 
 ## Local setup
 
-1. Use Node.js 18 or newer.
-2. Copy `.env.example` to `.env` and set `DATABASE_URL` only if you have a PostgreSQL database.
-3. Install dependencies with `npm install`.
-4. Start with `npm start`.
-5. Open `http://localhost:8080` and verify `GET /health`.
-
-For immersive AR, deploy over HTTPS and test on a compatible Android device/browser. Three.js is loaded from jsDelivr at runtime, so the browser needs access to that CDN. If that dependency should be self-hosted, vendor the matching Three.js module and update the import in `webxr-ar.js`.
-
-## Railway deployment
-
-1. Commit the contents of this folder into the existing GitHub repository/service that Railway already deploys. Keep the same Railway project, service, domain, and environment.
-2. Ensure the service root directory points to this project root.
-3. Railway should continue using Nixpacks and `npm start`; `railway.json` remains unchanged.
-4. If using Railway PostgreSQL, add the PostgreSQL service reference variable `DATABASE_URL` to the existing game service. No separate game service is required.
-5. Deploy and check `https://YOUR-EXISTING-DOMAIN/health`. A `dbEnabled:false` response means the server is running without an active database connection; `dbEnabled:true` means the database initialized.
-6. Test WebSocket play from two separate devices/browsers. For AR, test the immersive session on a supported device after HTTPS deployment.
-
-## Verification commands
+Requirements: Node.js 18+.
 
 ```bash
 npm install
-npm run check
-node --check db.js
+cp .env.example .env   # optional; configure DATABASE_URL if persistence is wanted
+npm start
 ```
 
-Manual regression checks:
+Open `http://localhost:8080` and check `GET /health`.
 
-- Join the same room from two clients; verify roster count and host handover after disconnect.
-- Join separate rooms and verify room isolation.
-- Test each weapon's switching, cooldown, ammo, reload, and firing feedback.
-- Test FFA and Team Battle damage/score; verify teammates cannot damage each other in Team Battle.
-- Test Solo Training AI target hits and wave respawn.
-- Test Survival AI damage, HP updates, and wave progression.
-- Test portrait gate, landscape lock, camera permission, gyro permission, touch aiming, and recenter.
-- Test WebXR entry, surface reticle, target placement, firing at placed practice drones, and exit/session-end cleanup.
-- Verify `/health`, `/api/leaderboard`, and Railway logs.
+## Environment variables
 
-## Known remaining work before calling this production-ready
+| Variable                    | Default | Purpose                                                                |
+| --------------------------- | ------: | ---------------------------------------------------------------------- |
+| `PORT`                      |  `8080` | HTTP/WebSocket listener port; Railway supplies this automatically.     |
+| `MAX_ROOMS`                 |   `200` | Maximum in-memory rooms.                                               |
+| `MAX_PLAYERS_PER_ROOM`      |     `6` | Room capacity; server clamps this to 2–12.                             |
+| `MATCH_DURATION_SEC`        |   `180` | Timed match duration.                                                  |
+| `RESPAWN_DELAY_MS`          |  `3500` | FFA/Team Battle respawn delay; minimum 1000 ms.                        |
+| `BATTLEFIELD_RADIUS`        |     `4` | Radius of the room-local virtual spawn ring.                           |
+| `DATABASE_URL`              |   unset | PostgreSQL connection string; persistence is disabled when unset.      |
+| `PGSSLMODE`                 |   unset | Set to `require` when your PostgreSQL provider requires SSL.           |
+| `PGSSL_REJECT_UNAUTHORIZED` | `false` | Set to `true` to enforce certificate verification when SSL is enabled. |
+| `PG_POOL_MAX`               |     `5` | PostgreSQL connection-pool maximum.                                    |
 
-This delivery is a substantial integration baseline, not a certification that every requested production feature is complete. The following still require implementation and device/load testing:
+## Railway deployment
 
-- Shared, server-authoritative world-space AR anchors and synchronized 3D targets/projectiles between players.
-- Server-side physical range and line-of-sight validation; current combat uses angular targeting.
-- Authenticated player accounts, achievements, match-history UI, profile/settings UI, and a polished leaderboard/results interface.
-- Dedicated AI behavior/attack patterns, difficulty balancing, and formal Survival match termination/results.
-- Reconnection state restoration and session identity beyond a display name.
-- Automated browser/device tests, WebSocket load tests, mobile profiling, and production Railway verification.
+1. Update the existing repository/service with this project folder's contents; do not create a replacement Railway service.
+2. Keep Nixpacks, `npm start`, `/health`, and the existing `PORT` behavior.
+3. Keep the existing Railway PostgreSQL `DATABASE_URL` reference if persistence is enabled.
+4. Deploy, then verify `/health` reports `ok: true`. `dbEnabled: true` indicates the schema and migrations initialized successfully.
+5. Test WebSocket multiplayer from at least two separate devices. Use HTTPS for camera access and supported WebXR devices.
 
-Do not represent these remaining items as implemented until their code and tests exist.
+The existing `railway.json` remains unchanged.
+
+## Verification
+
+```bash
+npm run check
+node --check db.js
+cp webxr-ar.js /tmp/webxr-ar.mjs && node --check /tmp/webxr-ar.mjs
+```
+
+Manual checks:
+
+1. Join the same room from two devices; confirm each sees the other player's callsign and health.
+2. Join separate rooms; confirm state does not leak between rooms.
+3. Face the virtual center on both devices and tap Recenter; test aiming at the opponent's hologram.
+4. Fire with each weapon and verify server-confirmed HP changes.
+5. Verify Team Battle friendly-fire prevention.
+6. Verify elimination, disabled firing while eliminated, and timed respawn in FFA/Team Battle.
+7. Verify no respawn and correct winner in Last Player Standing.
+8. Disconnect/reconnect and verify host handover and roster updates.
+9. Test camera, gyro, touch fallback, landscape gate, WebXR entry/exit, and cleanup on supported devices.
+10. Verify `/health`, `/api/leaderboard`, database migration status, and Railway logs.
+
+Syntax checks are not a substitute for two-device gameplay, WebXR, database, or production load testing. Those tests have not been performed in this delivery environment.

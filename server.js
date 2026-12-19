@@ -7,9 +7,20 @@ const db = require("./db");
 
 const PORT = Number(process.env.PORT) || 8080;
 const MAX_ROOMS = Math.max(1, Number(process.env.MAX_ROOMS) || 200);
-const MAX_PLAYERS_PER_ROOM = Math.max(2, Math.min(12, Number(process.env.MAX_PLAYERS_PER_ROOM) || 6));
+const MAX_PLAYERS_PER_ROOM = Math.max(
+  2,
+  Math.min(12, Number(process.env.MAX_PLAYERS_PER_ROOM) || 6)
+);
 const MAX_MESSAGE_BYTES = 4096;
 const MATCH_DURATION_SEC = Number(process.env.MATCH_DURATION_SEC) || 180;
+const RESPAWN_DELAY_MS = Math.max(
+  1000,
+  Number(process.env.RESPAWN_DELAY_MS) || 3500
+);
+const BATTLEFIELD_RADIUS = Math.max(
+  3,
+  Number(process.env.BATTLEFIELD_RADIUS) || 4
+);
 
 const GUN_SPECS = {
   rifle: {
@@ -46,7 +57,13 @@ const GUN_SPECS = {
   },
 };
 
-const GAME_MODES = new Set(["solo-training", "ffa", "team-battle", "survival"]);
+const GAME_MODES = new Set([
+  "solo-training",
+  "ffa",
+  "team-battle",
+  "survival",
+  "last-player-standing",
+]);
 
 const app = express();
 const publicDir = path.join(__dirname, "public");
@@ -81,7 +98,9 @@ app.get("/api/leaderboard", async (req, res) => {
     res.json({ ok: true, persistent: db.isDbEnabled(), leaderboard: rows });
   } catch (error) {
     console.error("[api] leaderboard failed:", error.message);
-    res.status(503).json({ ok: false, error: "Leaderboard temporarily unavailable." });
+    res
+      .status(503)
+      .json({ ok: false, error: "Leaderboard temporarily unavailable." });
   }
 });
 
@@ -140,6 +159,19 @@ function sanitizeGun(gun) {
     return gun;
   }
   return "rifle";
+}
+
+function createSpawnPosition(index, count) {
+  const angle = (Math.PI * 2 * index) / Math.max(2, count) - Math.PI / 2;
+  const x = Math.cos(angle) * BATTLEFIELD_RADIUS;
+  const z = Math.sin(angle) * BATTLEFIELD_RADIUS;
+  // Shared yaw convention: 0 points toward negative Z. Every player spawns facing the center.
+  const spawnYaw = Math.atan2(-x, z);
+  return { x, y: 0, z, spawnYaw };
+}
+
+function getWorldAim(player) {
+  return { yaw: player.spawnYaw + player.yaw, pitch: player.pitch };
 }
 
 function angleDiff(a, b) {
@@ -207,6 +239,13 @@ function serializeRoster(room) {
     kills: p.kills,
     deaths: p.deaths,
     gun: p.gun,
+    position: { x: p.x, y: p.y, z: p.z },
+    spawnYaw: p.spawnYaw,
+    aimYaw: p.spawnYaw + p.yaw,
+    aimPitch: p.pitch,
+    yaw: p.yaw,
+    pitch: p.pitch,
+    alive: p.alive,
     isHost: room.hostId === p.id,
   }));
 }
@@ -229,10 +268,16 @@ async function finishRoomMatch(code, room, winningTeam = null) {
     won:
       room.match.gameMode === "team-battle"
         ? p.team === winningTeam
+        : room.match.gameMode === "last-player-standing"
+        ? room.match.winnerId
+          ? p.id === room.match.winnerId
+          : p.alive
         : p.score > 0 &&
           p.score ===
             Math.max(...Array.from(room.players.values()).map((x) => x.score)),
   }));
+  for (const participant of participants)
+    participant.losses = participant.won ? 0 : 1;
 
   broadcastToRoom(code, {
     type: "match_end",
@@ -261,6 +306,7 @@ function leaveCurrentRoom(ws) {
 
   const room = rooms.get(roomCode);
   const leavingPlayer = room.players.get(clientId);
+  if (leavingPlayer?.respawnTimer) clearTimeout(leavingPlayer.respawnTimer);
   room.players.delete(clientId);
 
   if (room.hostId === clientId) {
@@ -284,6 +330,16 @@ function leaveCurrentRoom(ws) {
       hostId: room.hostId,
       count: room.players.size,
     });
+    if (
+      room.match?.gameMode === "last-player-standing" &&
+      room.players.size > 0
+    ) {
+      const survivors = Array.from(room.players.values()).filter(
+        (player) => player.alive
+      );
+      if (survivors.length <= 1)
+        finishRoomMatch(roomCode, room, survivors[0]?.team || null);
+    }
   }
 
   ws.roomCode = null;
@@ -316,14 +372,26 @@ wss.on("connection", (ws) => {
     if (msg.type === "profile_request") {
       const name = sanitizeName(msg.name);
       try {
-        const profile = await db.upsertPlayerProfile(name, sanitizeGun(msg.gun));
+        const profile = await db.upsertPlayerProfile(
+          name,
+          sanitizeGun(msg.gun)
+        );
         const leaderboard = await db.getLeaderboard(10);
         if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "profile_data", profile, leaderboard }));
+          ws.send(
+            JSON.stringify({ type: "profile_data", profile, leaderboard })
+          );
         }
       } catch (error) {
         console.error("[ws] profile request failed:", error.message);
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "profile_data", profile: { name, persistent: false }, leaderboard: [] }));
+        if (ws.readyState === WebSocket.OPEN)
+          ws.send(
+            JSON.stringify({
+              type: "profile_data",
+              profile: { name, persistent: false },
+              leaderboard: [],
+            })
+          );
       }
       return;
     }
@@ -365,7 +433,7 @@ wss.on("connection", (ws) => {
         ws.send(
           JSON.stringify({
             type: "error",
-            message: "Room is full (max 6 players).",
+            message: `Room is full (max ${MAX_PLAYERS_PER_ROOM} players).`,
           })
         );
         return;
@@ -378,7 +446,9 @@ wss.on("connection", (ws) => {
       const match = ensureRoomMatchState(room, code, gameMode);
 
       const requestedName = sanitizeName(pData.name || msg.name || "Ranger");
-      const roomNames = new Set(Array.from(room.players.values(), (player) => player.name.toLowerCase()));
+      const roomNames = new Set(
+        Array.from(room.players.values(), (player) => player.name.toLowerCase())
+      );
       let uniqueName = requestedName;
       let suffix = 2;
       while (roomNames.has(uniqueName.toLowerCase())) {
@@ -388,7 +458,18 @@ wss.on("connection", (ws) => {
       ws.playerName = uniqueName;
       ws.roomCode = code;
 
+      const occupiedSpawnSlots = new Set(
+        Array.from(room.players.values(), (player) => player.spawnIndex)
+      );
+      let spawnIndex = 0;
+      while (
+        occupiedSpawnSlots.has(spawnIndex) &&
+        spawnIndex < MAX_PLAYERS_PER_ROOM
+      )
+        spawnIndex += 1;
+      const spawn = createSpawnPosition(spawnIndex, MAX_PLAYERS_PER_ROOM);
       const playerRecord = {
+        spawnIndex,
         ws,
         id: ws.clientId,
         name: ws.playerName,
@@ -405,6 +486,10 @@ wss.on("connection", (ws) => {
         hits: 0,
         yaw: 0,
         pitch: 0,
+        ...spawn,
+        alive: true,
+        respawnTimer: null,
+        lastPositionAt: 0,
         color:
           typeof pData.color === "string"
             ? pData.color.slice(0, 12)
@@ -429,6 +514,11 @@ wss.on("connection", (ws) => {
             yaw: entry.yaw,
             pitch: entry.pitch,
             color: entry.color,
+            position: { x: entry.x, y: entry.y, z: entry.z },
+            spawnYaw: entry.spawnYaw,
+            aimYaw: entry.spawnYaw + entry.yaw,
+            aimPitch: entry.pitch,
+            alive: entry.alive,
           });
         }
       }
@@ -440,6 +530,21 @@ wss.on("connection", (ws) => {
           room: code,
           hostId: room.hostId,
           playerCount: room.players.size,
+          player: {
+            id: playerRecord.id,
+            position: {
+              x: playerRecord.x,
+              y: playerRecord.y,
+              z: playerRecord.z,
+            },
+            spawnYaw: playerRecord.spawnYaw,
+            alive: playerRecord.alive,
+          },
+          battlefield: {
+            radius: BATTLEFIELD_RADIUS,
+            coordinateSystem: "room-local-x-y-z",
+            calibration: "face the battlefield center; use Recenter if needed",
+          },
           peers,
           roster: serializeRoster(room),
           match: {
@@ -464,6 +569,11 @@ wss.on("connection", (ws) => {
           hp: playerRecord.hp,
           score: playerRecord.score,
           color: playerRecord.color,
+          position: { x: playerRecord.x, y: playerRecord.y, z: playerRecord.z },
+          spawnYaw: playerRecord.spawnYaw,
+          aimYaw: playerRecord.spawnYaw + playerRecord.yaw,
+          aimPitch: playerRecord.pitch,
+          alive: playerRecord.alive,
           hostId: room.hostId,
           playerCount: room.players.size,
           roster: serializeRoster(room),
@@ -477,6 +587,23 @@ wss.on("connection", (ws) => {
         hostId: room.hostId,
         count: room.players.size,
       });
+      broadcastToRoom(
+        code,
+        {
+          type: "PLAYER_POSITION",
+          player: {
+            id: playerRecord.id,
+            position: {
+              x: playerRecord.x,
+              y: playerRecord.y,
+              z: playerRecord.z,
+            },
+            spawnYaw: playerRecord.spawnYaw,
+            alive: playerRecord.alive,
+          },
+        },
+        ws.clientId
+      );
       return;
     }
 
@@ -502,6 +629,9 @@ wss.on("connection", (ws) => {
         nextAiAttackAt: Date.now() + 3500,
       };
       for (const p of room.players.values()) {
+        if (p.respawnTimer) clearTimeout(p.respawnTimer);
+        p.respawnTimer = null;
+        p.alive = true;
         p.hp = p.maxHp;
         p.score = 0;
         p.kills = 0;
@@ -522,7 +652,12 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    if (msg.type === "state" || msg.type === "STATE" || msg.type === "aim") {
+    if (
+      msg.type === "state" ||
+      msg.type === "STATE" ||
+      msg.type === "aim" ||
+      msg.type === "PLAYER_AIM"
+    ) {
       const pData =
         msg.player && typeof msg.player === "object" ? msg.player : msg;
       const now = Date.now();
@@ -536,32 +671,46 @@ wss.on("connection", (ws) => {
       self.pitch = Number.isFinite(pitch)
         ? Math.max(-1.2, Math.min(1.2, pitch))
         : self.pitch;
-      self.shield = Boolean(pData.shield);
+      self.shield = Boolean(pData.shield) && self.alive;
       self.mode = sanitizeTrackingMode(pData.mode || self.mode);
+      // Positions are server-assigned spawn slots. Clients cannot teleport themselves.
+      self.aimYaw = self.spawnYaw + self.yaw;
+      self.aimPitch = self.pitch;
       if (pData.gun || msg.gun) {
         self.gun = sanitizeGun(pData.gun || msg.gun);
       }
 
+      const statePayload = {
+        room: ws.roomCode,
+        player: {
+          id: ws.clientId,
+          name: self.name,
+          team: self.team,
+          mode: self.mode,
+          gun: self.gun,
+          hp: self.hp,
+          shield: self.shield,
+          score: self.score,
+          kills: self.kills,
+          yaw: self.yaw,
+          pitch: self.pitch,
+          color: self.color,
+          position: { x: self.x, y: self.y, z: self.z },
+          spawnYaw: self.spawnYaw,
+          aimYaw: self.aimYaw,
+          aimPitch: self.aimPitch,
+          alive: self.alive,
+          lastSyncAt: now,
+        },
+      };
       broadcastToRoom(
         ws.roomCode,
-        {
-          type: "STATE",
-          room: ws.roomCode,
-          player: {
-            id: ws.clientId,
-            name: self.name,
-            team: self.team,
-            mode: self.mode,
-            gun: self.gun,
-            hp: self.hp,
-            shield: self.shield,
-            score: self.score,
-            kills: self.kills,
-            yaw: self.yaw,
-            pitch: self.pitch,
-            color: self.color,
-          },
-        },
+        { type: "PLAYER_STATE", ...statePayload },
+        ws.clientId
+      );
+      broadcastToRoom(
+        ws.roomCode,
+        { type: "STATE", ...statePayload },
         ws.clientId
       );
       return;
@@ -569,7 +718,7 @@ wss.on("connection", (ws) => {
 
     if (msg.type === "shoot" || msg.type === "hit") {
       const match = ensureRoomMatchState(room, ws.roomCode, "ffa");
-      if (match.finished) return;
+      if (match.finished || !self.alive) return;
 
       const gun = sanitizeGun(msg.gun || self.gun);
       self.gun = gun;
@@ -582,8 +731,16 @@ wss.on("connection", (ws) => {
 
       const requestedYaw = Number(msg.yaw);
       const requestedPitch = Number(msg.pitch);
-      if (Number.isFinite(requestedYaw) && Math.abs(angleDiff(requestedYaw, self.yaw)) > 0.35) return;
-      if (Number.isFinite(requestedPitch) && Math.abs(requestedPitch - self.pitch) > 0.35) return;
+      if (
+        Number.isFinite(requestedYaw) &&
+        Math.abs(angleDiff(requestedYaw, self.yaw)) > 0.35
+      )
+        return;
+      if (
+        Number.isFinite(requestedPitch) &&
+        Math.abs(requestedPitch - self.pitch) > 0.35
+      )
+        return;
       const shotYaw = self.yaw;
       const shotPitch = self.pitch;
 
@@ -651,24 +808,36 @@ wss.on("connection", (ws) => {
 
       // Training and Survival are PvE modes; a missed/invalid AI shot must not
       // fall through into the player-versus-player hit resolver.
-      if (match.gameMode === "solo-training" || match.gameMode === "survival") return;
+      if (match.gameMode === "solo-training" || match.gameMode === "survival")
+        return;
 
       let verifiedTarget = null;
-      let bestError = spec.hitRadius + 0.12;
+      let bestDistance = Infinity;
+      const worldAim = getWorldAim(self);
       for (const [peerId, candidate] of room.players.entries()) {
-        if (peerId === ws.clientId) continue;
+        if (peerId === ws.clientId || !candidate.alive) continue;
         if (match.gameMode === "team-battle" && self.team === candidate.team)
           continue;
-        const errDist = Math.hypot(
-          angleDiff(candidate.yaw, shotYaw),
-          candidate.pitch - shotPitch
-        );
-        if (errDist <= bestError) {
-          bestError = errDist;
+        const dx = candidate.x - self.x;
+        const dy = candidate.y - self.y;
+        const dz = candidate.z - self.z;
+        const distance = Math.hypot(dx, dy, dz);
+        if (
+          distance > spec.maxRange ||
+          distance < 0.1 ||
+          distance >= bestDistance
+        )
+          continue;
+        const targetYaw = Math.atan2(dx, -dz);
+        const targetPitch = Math.atan2(dy, Math.hypot(dx, dz));
+        const yawError = Math.abs(angleDiff(targetYaw, worldAim.yaw));
+        const pitchError = Math.abs(targetPitch - worldAim.pitch);
+        const angularTolerance = Math.atan2(spec.hitRadius, distance) + 0.025;
+        if (Math.hypot(yawError, pitchError) <= angularTolerance) {
+          bestDistance = distance;
           verifiedTarget = candidate;
         }
       }
-
       if (!verifiedTarget) return;
 
       self.hits += 1;
@@ -681,16 +850,43 @@ wss.on("connection", (ws) => {
         self.kills += 1;
         self.score += 100;
         verifiedTarget.deaths += 1;
-        verifiedTarget.hp = verifiedTarget.maxHp;
+        verifiedTarget.alive = false;
         verifiedTarget.shield = false;
+        if (verifiedTarget.respawnTimer)
+          clearTimeout(verifiedTarget.respawnTimer);
 
         if (match.gameMode === "team-battle") {
           match.teamScores[self.team] = (match.teamScores[self.team] || 0) + 1;
-          if (match.teamScores[self.team] >= 15) {
+          if (match.teamScores[self.team] >= 15)
             finishRoomMatch(ws.roomCode, room, self.team);
-          }
-        } else if (self.kills >= 15 && room.players.size > 1) {
-          finishRoomMatch(ws.roomCode, room, null);
+        } else if (match.gameMode === "last-player-standing") {
+          const survivors = Array.from(room.players.values()).filter(
+            (p) => p.alive
+          );
+          if (survivors.length <= 1)
+            finishRoomMatch(ws.roomCode, room, survivors[0]?.team || null);
+        } else {
+          const targetId = verifiedTarget.id;
+          const targetRoomCode = ws.roomCode;
+          verifiedTarget.respawnTimer = setTimeout(() => {
+            const currentRoom = rooms.get(targetRoomCode);
+            const current = currentRoom?.players.get(targetId);
+            if (!current || currentRoom.match?.finished) return;
+            current.hp = current.maxHp;
+            current.alive = true;
+            current.shield = false;
+            current.respawnTimer = null;
+            broadcastToRoom(targetRoomCode, {
+              type: "PLAYER_RESPAWNED",
+              player: {
+                id: current.id,
+                hp: current.hp,
+                alive: true,
+                position: { x: current.x, y: current.y, z: current.z },
+              },
+              roster: serializeRoster(currentRoom),
+            });
+          }, RESPAWN_DELAY_MS);
         }
       } else {
         self.score += spec.scoreHit;
@@ -709,8 +905,19 @@ wss.on("connection", (ws) => {
         score: self.score,
         kills: self.kills,
         eliminated,
+        targetAlive: verifiedTarget.alive,
+        respawnDelayMs:
+          match.gameMode === "last-player-standing" ? 0 : RESPAWN_DELAY_MS,
         teamScores: match.teamScores,
       });
+      if (eliminated)
+        broadcastToRoom(ws.roomCode, {
+          type: "PLAYER_ELIMINATED",
+          playerId: verifiedTarget.id,
+          by: self.id,
+          byName: self.name,
+          gameMode: match.gameMode,
+        });
     }
   });
 
@@ -727,9 +934,13 @@ setInterval(() => {
       if (now >= (room.match.nextAiAttackAt || 0)) {
         const candidates = Array.from(room.players.values());
         if (candidates.length) {
-          const target = candidates[Math.floor(Math.random() * candidates.length)];
+          const target =
+            candidates[Math.floor(Math.random() * candidates.length)];
           const damage = Math.min(24, 6 + room.match.wave * 2);
-          target.hp = Math.max(0, target.hp - (target.shield ? Math.ceil(damage * 0.35) : damage));
+          target.hp = Math.max(
+            0,
+            target.hp - (target.shield ? Math.ceil(damage * 0.35) : damage)
+          );
           let eliminated = false;
           if (target.hp === 0) {
             eliminated = true;
@@ -747,12 +958,22 @@ setInterval(() => {
             wave: room.match.wave,
           });
         }
-        room.match.nextAiAttackAt = now + Math.max(1800, 5200 - room.match.wave * 180);
+        room.match.nextAiAttackAt =
+          now + Math.max(1800, 5200 - room.match.wave * 180);
       }
       continue;
     }
     const elapsedSec = (now - room.match.startedAt) / 1000;
     if (elapsedSec >= room.match.durationSec) {
+      if (room.match.gameMode === "last-player-standing") {
+        const candidates = Array.from(room.players.values()).filter(
+          (player) => player.alive
+        );
+        candidates.sort((a, b) => b.score - a.score || b.kills - a.kills);
+        room.match.winnerId = candidates[0]?.id || null;
+        finishRoomMatch(code, room, null);
+        continue;
+      }
       const winner =
         room.match.teamScores.ALPHA === room.match.teamScores.BRAVO
           ? null
@@ -764,10 +985,17 @@ setInterval(() => {
   }
 }, 5000);
 
-db.initDb().catch((error) => {
-  console.error("[startup] Continuing without persistent storage:", error.message);
-}).finally(() => {
-  server.listen(PORT, "0.0.0.0", () => {
-    console.log(`Light Wars AR multiplayer server listening on 0.0.0.0:${PORT}`);
+db.initDb()
+  .catch((error) => {
+    console.error(
+      "[startup] Continuing without persistent storage:",
+      error.message
+    );
+  })
+  .finally(() => {
+    server.listen(PORT, "0.0.0.0", () => {
+      console.log(
+        `Light Wars AR multiplayer server listening on 0.0.0.0:${PORT}`
+      );
+    });
   });
-});
