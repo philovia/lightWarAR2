@@ -1,6 +1,6 @@
 # Light Wars AR — Multiplayer Human PvP Upgrade
 
-This is an incremental upgrade of the supplied Express + native `ws` application. It keeps the existing single-page Vanilla JavaScript client, Canvas fallback renderer, WebXR module, PostgreSQL adapter, and Railway deployment model.
+This is an incremental upgrade of the supplied Express + native `ws` application. It keeps the existing single-page Vanilla JavaScript client, legacy Canvas renderer code (disabled as a gameplay entry path), WebXR module, PostgreSQL adapter, and Railway deployment model.
 
 ## What this version implements
 
@@ -18,9 +18,9 @@ This is an incremental upgrade of the supplied Express + native `ws` application
 
 ### Frontend and AR
 
-- Preserves the original lobby, camera feed, landscape gate, Canvas weapon renderer, weapon selector, controls, sounds, tracer effects, and touch aiming.
+- Preserves the lobby, landscape gate, weapon selector, combat controls, sounds, tracer effects, and weapon renderer assets. Gameplay entry and aiming are gated to Immersive AR; camera/gyro/touch gameplay fallback is disabled.
 - Adds deaths/alive status and Last Player Standing selection.
-- Renders opponents in the Canvas fallback using their synchronized virtual positions, callsigns, team color, health, shield, and alive state.
+- Retains the legacy Canvas opponent renderer in source, but it is not an available gameplay mode under the mandatory Immersive AR gate.
 - Adds lightweight procedural humanoid holograms and health bars to the WebXR scene.
 - Keeps practice drones as local practice targets. A local drone hit is not treated as a PvP hit; the server independently resolves human-player combat.
 - Uses a first-orientation calibration baseline. For consistent shared headings, players must face the battlefield center before tapping Recenter.
@@ -115,7 +115,7 @@ Manual checks:
 6. Verify elimination, disabled firing while eliminated, and timed respawn in FFA/Team Battle.
 7. Verify no respawn and correct winner in Last Player Standing.
 8. Disconnect/reconnect and verify host handover and roster updates.
-9. Test camera, gyro, touch fallback, landscape gate, WebXR entry/exit, and cleanup on supported devices.
+9. Test mandatory WebXR entry/exit, landscape gate, combat controls, and cleanup on supported devices. Optional local body tracking can run only after XR ends and only with explicit consent.
 10. Verify `/health`, `/api/leaderboard`, database migration status, and Railway logs.
 
 Syntax checks are not a substitute for two-device gameplay, WebXR, database, or production load testing. Those tests have not been performed in this delivery environment.
@@ -158,20 +158,19 @@ an account/login system or a complete anti-cheat system.
 
 ### Camera, depth, and WebXR limitations
 
-- Pose inference runs in the page's camera fallback mode and is capped at an
-  adaptive-friendly 9 inference frames per second, with up to four detected poses.
+- Pose inference runs only in the post-XR optional local camera-tracking mode and is capped at an
+  adaptive-friendly 9 inference frames per second, with up to four detected poses. It is not a gameplay fallback.
 - MediaPipe Pose Landmarker supplies normalized 2D image landmarks. The overlay
   is therefore a screen-space skeleton, not a measured 3D body mesh.
 - This implementation does not claim physical depth, room-scale coordinates,
   occlusion, shared anchors, or real-world hit registration.
 - Generic WebXR immersive AR does not expose camera frames to ordinary page
-  JavaScript on all browsers. Before entering immersive AR, the fallback camera
-  stream is stopped to avoid competing camera ownership. Pose tracking pauses
-  during immersive WebXR and the camera fallback resumes after XR ends.
+  JavaScript on all browsers. Pose tracking pauses during immersive WebXR. The optional
+  camera stream is reacquired after XR ends only when the user explicitly enabled tracking consent.
 - A browser/device-specific WebXR camera access extension would require a
   separately tested adapter; it is not assumed here.
 - If GPU model initialization fails, the module retries with CPU. If model
-  loading or camera permission fails, the existing virtual game remains usable.
+  loading or camera permission fails, optional body tracking is unavailable; mandatory Immersive AR gameplay remains separate.
 
 ### Runtime dependencies
 
@@ -187,3 +186,32 @@ only. They do not validate browser camera permissions, model download/CORS,
 GPU delegate compatibility, WebXR camera behavior, real-world pose quality,
 pairing under network failure, or mobile frame rate. Those require HTTPS browser
 and physical-device testing.
+
+## Mandatory Immersive AR and WebSocket recovery
+
+- Gameplay entry is gated by a successful `immersive-ar` WebXR session. The ordinary camera/gyro/touch gameplay entry button has been removed; unsupported devices receive a blocking error rather than a fallback gameplay mode.
+- The server rejects room joins whose tracking mode is not `webxr-ar`. This is a client-mode gate, not cryptographic proof that a browser has a physical AR camera session; a modified client can still spoof application messages.
+- WebSocket ownership is independent of the XR renderer. Starting or ending an XR session does not create or close the room socket. The server also blocks combat/aim updates while the player reports XR inactive.
+- The client maintains one socket, one reconnect timer, a 1-second exponential-backoff base, a 30-second cap, randomized jitter, a 10-second stable-connection reset, and a 12-attempt automatic retry ceiling. Returning the tab to the foreground or re-entering AR permits another retry.
+- The server sends native WebSocket ping frames every `WS_HEARTBEAT_INTERVAL_MS` (default `25000`) and terminates a connection after `WS_HEARTBEAT_TIMEOUT_MS` (default `60000`) without a pong.
+- Unexpected disconnects retain the player record for `PLAYER_RECONNECT_GRACE_MS` (default `60000`, clamped to 30–60 seconds). Reconnection uses a random server-issued bearer credential; only its SHA-256 hash is stored server-side. The credential expires after one hour, rotates after successful resume, and retains a 45-second previous-token overlap to tolerate a lost resume acknowledgement. It returns the authoritative player, roster, and match snapshot.
+- Credentials are held in browser `sessionStorage` to support a same-tab refresh. Treat them as secrets. They are not logged and are not written to PostgreSQL.
+- `/health` exposes a process `serverInstanceId` and disconnected-player count. A Railway process restart destroys in-memory rooms and credentials; the next resume is rejected and the client must start a new match. This implementation does not claim match recovery across process restarts.
+
+### Networking environment variables
+
+| Variable                    | Default | Purpose                                                      |
+| --------------------------- | ------: | ------------------------------------------------------------ |
+| `WS_HEARTBEAT_INTERVAL_MS`  | `25000` | Server WebSocket ping cadence                                |
+| `WS_HEARTBEAT_TIMEOUT_MS`   | `60000` | Maximum time without a pong before terminating that socket   |
+| `PLAYER_RECONNECT_GRACE_MS` | `60000` | Temporary player-session retention; clamped to 30–60 seconds |
+
+### Verification commands
+
+```bash
+npm install
+npm run check
+npm run test:ws
+```
+
+`test:ws` is an automated two-client smoke test for initial joins, duplicate JOIN idempotency, a simulated transport interruption, same-session recovery, peer continuity, application latency ping/pong, and rejection of non-WebXR join modes. It does not replace physical-device XR tests, six-player load tests, long-duration tests, or Railway restart tests.

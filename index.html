@@ -35,6 +35,7 @@
         touch-action: none;
       }
       #camera-video {
+        display:none !important;
         position: fixed;
         inset: 0;
         width: 100%;
@@ -43,6 +44,7 @@
         background: #060b18;
       }
       #ar-canvas {
+        display:none !important;
         position: fixed;
         inset: 0;
         width: 100%;
@@ -433,11 +435,14 @@
       <div class="pill">
         <div class="row">
           <span id="net-dot" class="dot"></span>
-          <span id="net-label">Offline</span>
+          <span id="net-label">DISCONNECTED</span>
+          <span id="net-latency" style="font-variant-numeric:tabular-nums">-- ms</span>
           <span>·</span>
           <span id="hud-room">ROOM ----</span>
           <span>·</span>
           <span id="hud-players">1P</span>
+          <span id="hud-match">--:--</span>
+          <span id="hud-team-score">A 0 · B 0</span>
           <span>·</span>
           <span id="hud-gun">BLASTER RIFLE</span>
         </div>
@@ -562,25 +567,18 @@
           <input id="consent-body-tracking" type="checkbox" style="width:16px;height:16px;min-width:16px;margin:1px 0 0;accent-color:#22d3ee" />
           I consent to local body-pose tracking for paired players. Camera frames and pose landmarks stay on this device.
         </label>
-        <button id="btn-join" class="primary" type="button">
-          Enable Camera & Join Room
-        </button>
         <button
           id="btn-enter-ar"
           class="primary"
           type="button"
-          style="
-            margin-top: 8px;
-            background: linear-gradient(90deg, #a78bfa, #22d3ee);
-          "
+          style="margin-top:8px;background:linear-gradient(90deg,#a78bfa,#22d3ee)"
         >
-          Start Immersive AR (supported Android devices)
+          JOIN & START IMMERSIVE AR
         </button>
-        <p class="muted" style="margin-top: 8px">
-          Immersive AR requires a WebXR-compatible browser and device. Camera,
-          gyro and touch fallback remain available. After joining, face the
-          virtual battlefield center and tap Recenter to calibrate your shared
-          heading.
+        <p class="muted" style="margin-top:8px">
+          Immersive AR is mandatory. A compatible WebXR browser and AR-capable device are required.
+          Ordinary camera, gyro, and touch gameplay are not available. After joining, face the
+          virtual battlefield center and tap Recenter to calibrate your heading.
         </p>
         <div id="lobby-err" class="err"></div>
       </div>
@@ -676,7 +674,7 @@
           name: "Ranger1",
           team: "FFA",
           gameMode: "ffa",
-          mode: "gyro-fallback",
+          mode: "webxr-ar",
           xrActive: false,
           gun: "rifle",
           hp: 100,
@@ -711,6 +709,14 @@
 
         let ws = null;
         let reconnectTimer = null;
+        let latencyTimer = null;
+        let foregroundProbeTimer = null;
+        let foregroundProbeStartedAt = 0;
+        let stableConnectionTimer = null;
+        let joinAckTimer = null;
+        let reconnectAttempt = 0;
+        let connectionGeneration = 0;
+        let intentionalSocketClose = false;
         let drag = null;
         let lastAimSent = 0;
 
@@ -995,14 +1001,112 @@
           document.getElementById("hud-score").textContent = state.score;
           document.getElementById("hud-kills").textContent = state.kills;
           document.getElementById("hud-deaths").textContent = state.deaths;
+          const match = state.match;
+          if (match?.startedAt && match?.durationSec) {
+            const elapsed = Math.max(0, Math.floor((Date.now() - match.startedAt) / 1000));
+            const remaining = Math.max(0, match.durationSec - elapsed);
+            document.getElementById("hud-match").textContent = `${String(Math.floor(remaining / 60)).padStart(2, "0")}:${String(remaining % 60).padStart(2, "0")}`;
+          }
+          const teamScores = match?.teamScores || { ALPHA: 0, BRAVO: 0 };
+          document.getElementById("hud-team-score").textContent = `A ${teamScores.ALPHA || 0} · B ${teamScores.BRAVO || 0}`;
           const aliveEl = document.getElementById("hud-alive");
           aliveEl.textContent = state.alive ? "ALIVE" : "ELIMINATED";
           aliveEl.style.color = state.alive ? "#34d399" : "#fb7185";
         }
 
         function setNetStatus(online, text) {
-          document.getElementById("net-dot").classList.toggle("online", online);
+          const dot = document.getElementById("net-dot");
+          dot.classList.toggle("online", online);
           document.getElementById("net-label").textContent = text;
+          dot.style.background = online ? "#34d399" : (text === "RECONNECTING" || text === "CONNECTION UNSTABLE") ? "#fbbf24" : "#fb7185";
+        }
+
+        const SESSION_TOKEN_KEY = "lightwars.session.token";
+        const SESSION_META_KEY = "lightwars.session.meta";
+        let activeReconnectCredential = null;
+        let activeSessionId = null;
+        let activeSessionRoom = null;
+        const BACKOFF_BASE_MS = 1000;
+        const BACKOFF_MAX_MS = 30000;
+        const MAX_RECONNECT_ATTEMPTS = 12;
+        const STABLE_RESET_MS = 10000;
+
+        function savedSession() {
+          try {
+            const saved = JSON.parse(sessionStorage.getItem(SESSION_TOKEN_KEY) || "null");
+            if (saved?.token) return saved;
+          } catch {}
+          return activeReconnectCredential ? { token: activeReconnectCredential, id: activeSessionId, room: activeSessionRoom } : null;
+        }
+        function persistSession(token) {
+          if (!token || !state.id) return;
+          activeReconnectCredential = token;
+          activeSessionId = state.id;
+          activeSessionRoom = state.room;
+          try {
+            sessionStorage.setItem(SESSION_TOKEN_KEY, JSON.stringify({ token, id: state.id, room: state.room }));
+            sessionStorage.setItem(SESSION_META_KEY, JSON.stringify({ room: state.room, name: state.name, team: state.team, gameMode: state.gameMode, gun: state.gun }));
+          } catch {}
+        }
+        function clearSavedSession() {
+          activeReconnectCredential = null;
+          activeSessionId = null;
+          activeSessionRoom = null;
+          try { sessionStorage.removeItem(SESSION_TOKEN_KEY); sessionStorage.removeItem(SESSION_META_KEY); } catch {}
+        }
+        function scheduleReconnect() {
+          if (reconnectTimer || document.visibilityState === "prerender") return;
+          if (reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
+            setNetStatus(false, "DISCONNECTED");
+            errEl.textContent = state.id
+              ? "Automatic reconnection paused after repeated failures. Return to Immersive AR to retry; the match session is recoverable only within the server grace period."
+              : "Could not connect to the game server after repeated attempts. Check the relay and retry from Immersive AR.";
+            return;
+          }
+          const ceiling = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * (2 ** Math.min(reconnectAttempt, 8)));
+          const delay = Math.round(ceiling * (0.5 + Math.random()));
+          reconnectAttempt += 1;
+          setNetStatus(false, "RECONNECTING");
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            connectRelay();
+          }, delay);
+        }
+        let lastLatencyPongAt = 0;
+        function startLatencyMonitor(socket) {
+          if (latencyTimer) clearInterval(latencyTimer);
+          lastLatencyPongAt = Date.now();
+          latencyTimer = setInterval(() => {
+            if (socket !== ws || socket.readyState !== WebSocket.OPEN) return;
+            socket.send(JSON.stringify({ type: "latency_ping", sentAt: Date.now() }));
+          }, 10000);
+        }
+        function applyJoinedSession(msg) {
+          state.id = msg.id;
+          state.hostId = msg.hostId;
+          state.team = msg.player?.team || state.team;
+          state.match = msg.match || state.match || null;
+          state.spawnYaw = Number(msg.player?.spawnYaw) || 0;
+          state.position = msg.player?.position || state.position;
+          state.hp = Number.isFinite(Number(msg.player?.hp)) ? Number(msg.player.hp) : state.hp;
+          state.shield = Boolean(msg.player?.shield);
+          state.score = Number(msg.player?.score) || 0;
+          state.kills = Number(msg.player?.kills) || 0;
+          state.deaths = Number(msg.player?.deaths) || 0;
+          state.alive = msg.player?.alive !== false;
+          state.gun = msg.player?.gun || state.gun;
+          state.peers.clear();
+          (msg.peers || []).forEach((peer) => state.peers.set(peer.id, peer));
+          if (msg.match) {
+            state.gameMode = msg.match.gameMode || state.gameMode;
+            if (Array.isArray(msg.match.aiTargets)) state.drones = msg.match.aiTargets;
+          }
+          if (msg.reconnectToken) persistSession(msg.reconnectToken);
+          if (stableConnectionTimer) clearTimeout(stableConnectionTimer);
+          stableConnectionTimer = setTimeout(() => { reconnectAttempt = 0; }, STABLE_RESET_MS);
+          setNetStatus(true, "CONNECTED");
+          updateHud();
+          if (msg.resumed) pushFeed("Connection restored · match state synchronized");
         }
 
         function resolveWsUrl() {
@@ -1015,45 +1119,18 @@
           return `${proto}//${location.host}`;
         }
 
-        async function initTracking() {
-          const supportsXrAr =
-            navigator.xr &&
-            (await navigator.xr
-              .isSessionSupported("immersive-ar")
-              .catch(() => false));
-          state.webxrSupported = Boolean(supportsXrAr);
-          // Support detection is not an active AR session. The WebXR module changes
-          // this to webxr-ar only after requestSession() and renderer setup succeed.
-          state.mode = "gyro-fallback";
-
-          if (navigator.mediaDevices?.getUserMedia && !videoEl.srcObject) {
-            const stream = await navigator.mediaDevices.getUserMedia({
-              video: { facingMode: { ideal: "environment" } },
-              audio: false,
-            });
-            videoEl.srcObject = stream;
-            await videoEl.play().catch(() => {});
-          }
-          if (document.getElementById("consent-body-tracking").checked) {
-            window.LightWarsPersonTracking?.start(videoEl).catch((trackingError) => {
-              const status = document.getElementById("tracking-status");
-              if (status) status.textContent = trackingError.message || "Pose tracking unavailable; game remains playable.";
-            });
-          } else {
-            document.getElementById("tracking-status").textContent = "Camera available for game view; body tracking consent is off.";
-          }
-
-          if (
-            typeof window.DeviceOrientationEvent !== "undefined" &&
-            typeof window.DeviceOrientationEvent.requestPermission ===
-              "function"
-          ) {
-            const res = await window.DeviceOrientationEvent.requestPermission();
-            if (res !== "granted") {
-              throw new Error("Gyro denied; touch-drag aim is still active.");
-            }
-          }
+        function restoreSavedSessionPreferences() {
+          try {
+            const saved = JSON.parse(sessionStorage.getItem("lightwars.session.meta") || "null");
+            if (!saved) return;
+            if (saved.room) document.getElementById("inp-room").value = saved.room;
+            if (saved.name) document.getElementById("inp-name").value = saved.name;
+            if (saved.team) document.getElementById("sel-team").value = saved.team;
+            if (saved.gameMode) document.getElementById("sel-mode").value = saved.gameMode;
+            if (saved.gun) document.getElementById("sel-gun").value = saved.gun;
+          } catch {}
         }
+        restoreSavedSessionPreferences();
 
 
         // Room-scoped explicit pairing: the player in view creates a short-lived code;
@@ -1136,75 +1213,82 @@
           }
         });
 
-        window.LightWarsResumeCamera = async () => {
-          if (!navigator.mediaDevices?.getUserMedia || videoEl.srcObject) return;
-          try {
-            const stream = await navigator.mediaDevices.getUserMedia({
-              video: { facingMode: { ideal: "environment" } }, audio: false
-            });
-            videoEl.srcObject = stream;
-            await videoEl.play().catch(() => {});
-            if (document.getElementById("consent-body-tracking").checked) {
-              await window.LightWarsPersonTracking?.start(videoEl);
-            }
-          } catch (error) {
-            document.getElementById("tracking-status").textContent =
-              `Camera fallback unavailable: ${error.message || error}`;
-          }
-        };
 
-        addEventListener(
-          "deviceorientation",
-          (e) => {
-            if (!state.isLandscape || e.alpha == null || e.beta == null) return;
-            state.lastAlpha = e.alpha;
-            if (state.yawOffset == null) state.yawOffset = e.alpha;
-            state.yaw = ((e.alpha - state.yawOffset) * Math.PI) / 180;
-            state.pitch = Math.max(
-              -0.7,
-              Math.min(0.7, ((e.beta - 75) * Math.PI) / 180)
-            );
-          },
-          { passive: true }
-        );
+
+
 
         function connectRelay() {
-          if (reconnectTimer) clearTimeout(reconnectTimer);
-          if (
-            ws &&
-            (ws.readyState === WebSocket.OPEN ||
-              ws.readyState === WebSocket.CONNECTING)
-          ) {
-            ws.close();
-          }
+          if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+          if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+          const generation = ++connectionGeneration;
           const url = resolveWsUrl();
-          setNetStatus(false, "Connecting");
-          ws = new WebSocket(url);
+          setNetStatus(false, reconnectAttempt ? "RECONNECTING" : "CONNECTING");
+          let socket;
+          try { socket = new WebSocket(url); }
+          catch (error) { setNetStatus(false, "DISCONNECTED"); scheduleReconnect(); return; }
+          ws = socket;
 
-          ws.addEventListener("open", () => {
-            setNetStatus(true, "Online");
-            ws.send(
-              JSON.stringify({
-                type: "join",
-                room: state.room,
-                name: state.name,
-                team: state.team,
-                gameMode: state.gameMode,
-                mode: state.mode,
-                gun: state.gun,
-              })
-            );
+          socket.addEventListener("open", () => {
+            if (socket !== ws || generation !== connectionGeneration) return;
+            startLatencyMonitor(socket);
+            if (joinAckTimer) clearTimeout(joinAckTimer);
+            const saved = savedSession();
+            const handshakePayload = saved?.token && saved.id && saved.room === state.room
+              ? { type: "resume", room: saved.room, id: saved.id, token: saved.token, xrActive: state.xrActive }
+              : { type: "join", room: state.room, name: state.name, team: state.team, gameMode: state.gameMode, mode: "webxr-ar", xrActive: state.xrActive, gun: state.gun };
+            let handshakeRetries = 0;
+            const sendHandshake = () => {
+              if (socket !== ws || socket.readyState !== WebSocket.OPEN) return;
+              socket.send(JSON.stringify(handshakePayload));
+              joinAckTimer = setTimeout(() => {
+                if (socket !== ws || socket.readyState !== WebSocket.OPEN) return;
+                if (handshakeRetries < 2) { handshakeRetries += 1; sendHandshake(); }
+                else socket.close(4003, "Join acknowledgement timeout");
+              }, 12000);
+            };
+            sendHandshake();
           });
 
-          ws.addEventListener("message", (ev) => {
+          socket.addEventListener("message", (ev) => {
+            if (socket !== ws) return;
             let msg;
-            try {
-              msg = JSON.parse(ev.data);
-            } catch {
-              return;
-            }
+            try { msg = JSON.parse(ev.data); } catch { return; }
 
-            if (msg.type === "pairing_code") {
+            if (msg.type === "latency_pong") {
+              lastLatencyPongAt = Date.now();
+              if (foregroundProbeTimer && Number(msg.sentAt) >= foregroundProbeStartedAt) {
+                clearTimeout(foregroundProbeTimer);
+                foregroundProbeTimer = null;
+                foregroundProbeStartedAt = 0;
+              }
+              const latency = Math.max(0, Date.now() - Number(msg.sentAt || Date.now()));
+              document.getElementById("net-latency").textContent = `${latency} ms`;
+              if (latency >= 1500) setNetStatus(false, "CONNECTION UNSTABLE");
+              else if (ws === socket) setNetStatus(true, "CONNECTED");
+            } else if (msg.type === "joined") {
+              if (joinAckTimer) { clearTimeout(joinAckTimer); joinAckTimer = null; }
+              applyJoinedSession(msg);
+            } else if (msg.type === "session_invalid") {
+              if (joinAckTimer) { clearTimeout(joinAckTimer); joinAckTimer = null; }
+              clearSavedSession();
+              state.id = null;
+              state.peers.clear();
+              setNetStatus(false, "DISCONNECTED");
+              errEl.textContent = `${msg.reason || "Match session expired."} Exit Immersive AR and rejoin to start a new match.`;
+              if (socket === ws) { ws = null; socket.close(4002, "Session recovery unavailable"); }
+              lobbyEl.style.display = "flex";
+            } else if (msg.type === "peer_disconnected" || msg.type === "peer_reconnected") {
+              if (Array.isArray(msg.roster)) {
+                msg.roster.forEach((player) => {
+                  if (player.id !== state.id) state.peers.set(player.id, { ...(state.peers.get(player.id) || {}), ...player });
+                });
+              } else {
+                const peer = state.peers.get(msg.id);
+                if (peer) peer.connected = msg.type === "peer_reconnected";
+              }
+              state.hostId = msg.hostId || state.hostId;
+              updateHud();
+            } else if (msg.type === "pairing_code") {
               document.getElementById("pair-code-display").textContent = `Show this code to the camera player: ${msg.token} (expires in 60s)`;
               document.getElementById("tracking-status").textContent = "Pairing code generated. Share it only with the player pairing you.";
             } else if (msg.type === "pairing_verified") {
@@ -1214,38 +1298,19 @@
               verifiedPairCandidate = null;
               window.LightWarsPersonTracking?.unpairAll();
               document.getElementById("tracking-status").textContent = "Player pairing revoked.";
-            } else if (msg.type === "joined") {
-              state.id = msg.id;
-              state.hostId = msg.hostId;
-              state.spawnYaw = Number(msg.player?.spawnYaw) || 0;
-              state.position = msg.player?.position || state.position;
-              state.alive = msg.player?.alive !== false;
-              state.deaths = 0;
-              state.peers.clear();
-              (msg.peers || []).forEach((p) => state.peers.set(p.id, p));
-              if (msg.match) {
-                state.gameMode = msg.match.gameMode || state.gameMode;
-                if (Array.isArray(msg.match.aiTargets))
-                  state.drones = msg.match.aiTargets;
-              }
-              updateHud();
             } else if (msg.type === "peer_joined") {
-              state.peers.set(msg.id, msg);
+              state.peers.set(msg.id, { ...msg, connected: true });
               pushFeed(`${msg.name} joined ${state.room}`);
               updateHud();
             } else if (msg.type === "peer_left") {
               state.peers.delete(msg.id);
               state.hostId = msg.hostId || state.hostId;
               updateHud();
-            } else if (
-              msg.type === "STATE" ||
-              msg.type === "PLAYER_STATE" ||
-              msg.type === "PLAYER_POSITION"
-            ) {
-              const p = msg.player || msg;
-              if (!p || p.id === state.id) return;
-              state.peers.set(p.id, { ...(state.peers.get(p.id) || {}), ...p });
-              window.LightWarsPersonTracking?.updatePlayer(p);
+            } else if (msg.type === "STATE" || msg.type === "PLAYER_STATE" || msg.type === "PLAYER_POSITION") {
+              const player = msg.player || msg;
+              if (!player || player.id === state.id) return;
+              state.peers.set(player.id, { ...(state.peers.get(player.id) || {}), ...player, connected: true });
+              window.LightWarsPersonTracking?.updatePlayer(player);
             } else if (msg.type === "pairing_claimed") {
               document.getElementById("tracking-status").textContent = `Pairing code claimed by ${msg.by}.`;
             } else if (msg.type === "shot") {
@@ -1253,110 +1318,92 @@
               playRealGunSound(msg.gun || "rifle");
             } else if (msg.type === "hit") {
               if (msg.targetId === state.id) {
-                state.hp = msg.hp;
-                state.shield = msg.shield;
-                if (msg.eliminated) {
-                  state.alive = false;
-                  state.deaths += 1;
-                }
-                hitFlash.style.opacity = "1";
-                setTimeout(() => (hitFlash.style.opacity = "0"), 140);
-                pushFeed(
-                  msg.eliminated
-                    ? `You were eliminated by ${msg.shooterName}`
-                    : `Hit by ${msg.shooterName} · -${msg.damage} HP`
-                );
+                state.hp = msg.hp; state.shield = msg.shield;
+                if (msg.eliminated) { state.alive = false; state.deaths += 1; }
+                hitFlash.style.opacity = "1"; setTimeout(() => (hitFlash.style.opacity = "0"), 140);
+                pushFeed(msg.eliminated ? `You were eliminated by ${msg.shooterName}` : `Hit by ${msg.shooterName} · -${msg.damage} HP`);
               }
+              if (msg.teamScores && state.match) state.match.teamScores = msg.teamScores;
               if (msg.shooterId === state.id) {
-                state.score = msg.score;
-                state.kills = msg.kills;
-                const hitLabel =
-                  msg.hitPart === "phone"
-                    ? "phone"
-                    : msg.hitPart === "head"
-                    ? "head"
-                    : msg.hitPart === "left-leg" || msg.hitPart === "right-leg"
-                    ? "leg"
-                    : msg.hitPart === "left-arm" || msg.hitPart === "right-arm"
-                    ? "arm"
-                    : "body";
-                pushFeed(
-                  msg.eliminated
-                    ? `ELIMINATED ${msg.targetName}!`
-                    : `Hit ${msg.targetName}'s ${hitLabel} · -${msg.damage} HP`
-                );
+                state.score = msg.score; state.kills = msg.kills;
+                const hitLabel = msg.hitPart === "phone" ? "phone" : msg.hitPart === "head" ? "head" : msg.hitPart === "left-leg" || msg.hitPart === "right-leg" ? "leg" : msg.hitPart === "left-arm" || msg.hitPart === "right-arm" ? "arm" : "body";
+                pushFeed(msg.eliminated ? `ELIMINATED ${msg.targetName}!` : `Hit ${msg.targetName}'s ${hitLabel} · -${msg.damage} HP`);
               }
               const peer = state.peers.get(msg.targetId);
-              if (peer) {
-                peer.hp = msg.hp;
-                peer.shield = msg.shield;
-                if (msg.eliminated) peer.alive = false;
-                window.LightWarsPersonTracking?.updatePlayer(peer);
-              }
+              if (peer) { peer.hp = msg.hp; peer.shield = msg.shield; if (msg.eliminated) peer.alive = false; window.LightWarsPersonTracking?.updatePlayer(peer); }
               updateHud();
             } else if (msg.type === "PLAYER_ELIMINATED") {
-              const peer = state.peers.get(msg.playerId);
-              if (peer) peer.alive = false;
+              const peer = state.peers.get(msg.playerId); if (peer) peer.alive = false;
               if (msg.playerId === state.id) state.alive = false;
-              pushFeed(`${msg.byName || "Opponent"} eliminated a player`);
-              updateHud();
+              pushFeed(`${msg.byName || "Opponent"} eliminated a player`); updateHud();
             } else if (msg.type === "PLAYER_RESPAWNED") {
               const player = msg.player || {};
-              if (player.id === state.id) {
-                state.alive = true;
-                state.hp = player.hp || 100;
-                state.shield = false;
-                pushFeed("Respawned — re-enter combat");
-              } else if (state.peers.has(player.id)) {
-                Object.assign(state.peers.get(player.id), player);
-              }
+              if (player.id === state.id) { state.alive = true; state.hp = player.hp || 100; state.shield = false; pushFeed("Respawned — re-enter combat"); }
+              else if (state.peers.has(player.id)) Object.assign(state.peers.get(player.id), player);
               updateHud();
             } else if (msg.type === "match_end") {
-              const winner = msg.roster?.find((p) => p.id === state.id)?.won;
+              if (state.match) state.match.finished = true;
+              const winner = msg.roster?.find((player) => player.id === state.id)?.won;
               pushFeed(winner ? "MATCH VICTORY" : "MATCH FINISHED");
-              if (Array.isArray(msg.roster)) {
-                const me = msg.roster.find((p) => p.id === state.id);
-                if (me) {
-                  state.kills = me.kills || state.kills;
-                  state.deaths = me.deaths || state.deaths;
-                }
-              }
+              if (Array.isArray(msg.roster)) { const me = msg.roster.find((player) => player.id === state.id); if (me) { state.kills = me.kills || state.kills; state.deaths = me.deaths || state.deaths; } }
               updateHud();
             } else if (msg.type === "ai_hit") {
-              if (msg.shooterId === state.id) {
-                state.score = Number(msg.score) || state.score;
-                state.kills = Number(msg.kills) || state.kills;
-              }
+              if (msg.shooterId === state.id) { state.score = Number(msg.score) || state.score; state.kills = Number(msg.kills) || state.kills; }
               if (Array.isArray(msg.aiTargets)) state.drones = msg.aiTargets;
-              pushFeed(
-                msg.destroyed ? "Training target destroyed" : "Target hit"
-              );
-              updateHud();
+              pushFeed(msg.destroyed ? "Training target destroyed" : "Target hit"); updateHud();
             } else if (msg.type === "mode_state") {
               state.gameMode = msg.gameMode || state.gameMode;
+              state.match = { ...(state.match || {}), gameMode: state.gameMode, startedAt: Date.now(), durationSec: state.match?.durationSec || 180, teamScores: msg.teamScores || { ALPHA: 0, BRAVO: 0 } };
               if (Array.isArray(msg.aiTargets)) state.drones = msg.aiTargets;
             } else if (msg.type === "survival_hit") {
               if (msg.targetId === state.id) {
-                state.hp = msg.hp;
-                hitFlash.style.opacity = "1";
-                setTimeout(() => (hitFlash.style.opacity = "0"), 180);
-                pushFeed(
-                  msg.eliminated
-                    ? `Downed by wave ${msg.wave}`
-                    : `Survival damage: ${msg.damage}`
-                );
-                updateHud();
+                state.hp = msg.hp; hitFlash.style.opacity = "1"; setTimeout(() => (hitFlash.style.opacity = "0"), 180);
+                pushFeed(msg.eliminated ? `Downed by wave ${msg.wave}` : `Survival damage: ${msg.damage}`); updateHud();
               }
             } else if (msg.type === "error") {
               errEl.textContent = msg.message || "Room error";
+              if (!state.id) {
+                if (joinAckTimer) { clearTimeout(joinAckTimer); joinAckTimer = null; }
+                intentionalSocketClose = true;
+                socket.close(4004, "Room join rejected");
+              }
             }
           });
 
-          ws.addEventListener("close", () => {
-            setNetStatus(false, "Reconnecting");
-            reconnectTimer = setTimeout(connectRelay, 2000);
+          socket.addEventListener("close", (event) => {
+            if (socket !== ws) return;
+            ws = null;
+            if (latencyTimer) { clearInterval(latencyTimer); latencyTimer = null; }
+            if (foregroundProbeTimer) { clearTimeout(foregroundProbeTimer); foregroundProbeTimer = null; foregroundProbeStartedAt = 0; }
+            if (joinAckTimer) { clearTimeout(joinAckTimer); joinAckTimer = null; }
+            if (stableConnectionTimer) { clearTimeout(stableConnectionTimer); stableConnectionTimer = null; }
+            if (intentionalSocketClose) { intentionalSocketClose = false; setNetStatus(false, "DISCONNECTED"); return; }
+            setNetStatus(false, "RECONNECTING");
+            console.warn(`[client-ws] closed code=${event.code} reason=${event.reason || "none"}`);
+            scheduleReconnect();
+          });
+          socket.addEventListener("error", () => {
+            if (socket === ws) setNetStatus(false, "CONNECTION UNSTABLE");
           });
         }
+
+        document.addEventListener("visibilitychange", () => {
+          if (document.visibilityState !== "visible" || !state.id) return;
+          if (reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) reconnectAttempt = 0;
+          if (ws?.readyState === WebSocket.OPEN) {
+            foregroundProbeStartedAt = Date.now();
+            ws.send(JSON.stringify({ type: "latency_ping", sentAt: foregroundProbeStartedAt }));
+            if (foregroundProbeTimer) clearTimeout(foregroundProbeTimer);
+            const probeSocket = ws;
+            foregroundProbeTimer = setTimeout(() => {
+              if (probeSocket === ws && probeSocket.readyState === WebSocket.OPEN && lastLatencyPongAt < foregroundProbeStartedAt) {
+                probeSocket.close(4000, "Foreground heartbeat probe failed");
+              }
+              foregroundProbeTimer = null;
+              foregroundProbeStartedAt = 0;
+            }, 5000);
+          } else if (!ws || ws.readyState === WebSocket.CLOSED) scheduleReconnect();
+        });
 
         function spawnTracerBurst(
           gunKey,
@@ -1397,7 +1444,7 @@
         }
 
         function reload() {
-          if (!state.isLandscape) return;
+          if (!state.isLandscape || !state.xrActive) return;
           if (state.reloading || state.ammo === state.maxAmmo) return;
           const spec = GUNS[state.gun] || GUNS.rifle;
           state.reloading = true;
@@ -1412,7 +1459,7 @@
         }
 
         function fire() {
-          if (!state.isLandscape || !state.alive) {
+          if (!state.xrActive || !state.isLandscape || !state.alive) {
             if (!state.alive)
               pushFeed("You are eliminated — waiting to respawn");
             return;
@@ -1490,7 +1537,7 @@
         let grenades = 2;
         const grenadeBtn = document.getElementById("btn-grenade");
         grenadeBtn.addEventListener("click", () => {
-          if (!state.isLandscape || !state.alive || grenades <= 0) return;
+          if (!state.xrActive || !state.isLandscape || !state.alive || grenades <= 0) return;
           grenades -= 1;
           document.getElementById("grenade-count").textContent = String(grenades);
           window.dispatchEvent(new CustomEvent("lightwars:grenade", {
@@ -1516,50 +1563,7 @@
           lobbyEl.style.display = "flex";
         });
 
-        addEventListener("pointerdown", (e) => {
-          if (!state.isLandscape) return;
-          if (e.target.closest("button, .card, .pill, #gun-bar")) return;
-          drag = { x: e.clientX, y: e.clientY };
-        });
-        addEventListener("pointermove", (e) => {
-          if (!state.isLandscape || !drag) return;
-          state.yaw += (e.clientX - drag.x) * 0.006;
-          state.pitch = Math.max(
-            -0.7,
-            Math.min(0.7, state.pitch - (e.clientY - drag.y) * 0.005)
-          );
-          drag = { x: e.clientX, y: e.clientY };
-        });
-        addEventListener("pointerup", () => (drag = null));
 
-        document
-          .getElementById("btn-join")
-          .addEventListener("click", async () => {
-            errEl.textContent = "";
-            unlockAudio();
-            await requestLandscapeLock();
-            state.name =
-              document.getElementById("inp-name").value.trim() || "Ranger1";
-            state.room = (
-              document.getElementById("inp-room").value.trim().toUpperCase() ||
-              "LASR"
-            ).slice(0, 6);
-            state.gameMode = document.getElementById("sel-mode").value;
-            state.team =
-              state.gameMode === "team-battle"
-                ? document.getElementById("sel-team").value
-                : "FFA";
-            setGun(selGunEl.value, true);
-            try {
-              await initTracking();
-            } catch (err) {
-              errEl.textContent =
-                err.message || "Camera/gyro unavailable; touch aim enabled.";
-            }
-            connectRelay();
-            lobbyEl.style.display = "none";
-            updateHud();
-          });
 
         window.LightWarsSetAim = (yaw, pitch) => {
           if (Number.isFinite(yaw)) state.yaw = yaw;
@@ -1574,31 +1578,58 @@
           pitch: state.pitch,
           peers: Array.from(state.peers.values()),
         });
+        window.LightWarsResumeCamera = async () => {
+          const consent = document.getElementById("consent-body-tracking");
+          if (!consent?.checked || !navigator.mediaDevices?.getUserMedia || videoEl.srcObject) return;
+          try {
+            const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
+            videoEl.srcObject = stream;
+            await videoEl.play().catch(() => {});
+            await window.LightWarsPersonTracking?.start(videoEl);
+          } catch (error) {
+            const status = document.getElementById("tracking-status");
+            if (status) status.textContent = `Optional local body tracking unavailable: ${error.message || error}`;
+          }
+        };
+
         window.addEventListener("lightwars:xr-start", () => {
           state.xrActive = true;
+          if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "xr_presence", active: true }));
         });
         window.addEventListener("lightwars:xr-end", () => {
           state.xrActive = false;
+          if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "xr_presence", active: false }));
         });
         document
           .getElementById("btn-exit-ar")
           .addEventListener("click", () => window.LightWarsXR?.end());
 
         window.LightWarsConnect = () => {
-          state.name =
-            document.getElementById("inp-name").value.trim() || "Ranger1";
-          state.room = (
-            document.getElementById("inp-room").value.trim().toUpperCase() ||
-            "LASR"
-          ).slice(0, 6);
-          state.gameMode = document.getElementById("sel-mode").value;
-          state.team =
-            state.gameMode === "team-battle"
-              ? document.getElementById("sel-team").value
-              : "FFA";
+          state.name = document.getElementById("inp-name").value.trim() || "Ranger1";
+          state.room = (document.getElementById("inp-room").value.trim().toUpperCase() || "LASR").slice(0, 6);
           state.mode = "webxr-ar";
-          setGun(selGunEl.value, true);
-          connectRelay();
+          if (ws?.readyState === WebSocket.OPEN && state.id && activeSessionRoom && activeSessionRoom !== state.room) {
+            // An explicit room change leaves the old membership on this socket
+            // and joins the new room without creating a second WebSocket.
+            clearSavedSession();
+            state.id = null;
+            state.peers.clear();
+            state.gameMode = document.getElementById("sel-mode").value;
+            state.team = state.gameMode === "team-battle" ? document.getElementById("sel-team").value : "FFA";
+            setGun(selGunEl.value, true);
+            ws.send(JSON.stringify({ type: "join", room: state.room, name: state.name, team: state.team, gameMode: state.gameMode, mode: "webxr-ar", xrActive: true, gun: state.gun }));
+            joinAckTimer = setTimeout(() => { if (ws?.readyState === WebSocket.OPEN && !state.id) ws.close(4003, "Room join acknowledgement timeout"); }, 12000);
+          } else if (state.id && activeSessionRoom === state.room && ws?.readyState === WebSocket.OPEN) {
+            // Re-entering AR in the same room does not reset the match or socket.
+            state.gameMode = state.match?.gameMode || state.gameMode;
+            setGun(state.gun, true);
+          } else {
+            state.gameMode = document.getElementById("sel-mode").value;
+            state.team = state.gameMode === "team-battle" ? document.getElementById("sel-team").value : "FFA";
+            setGun(selGunEl.value, true);
+            if (!ws || ws.readyState === WebSocket.CLOSED) reconnectAttempt = 0;
+            connectRelay();
+          }
           lobbyEl.style.display = "none";
           updateHud();
         };
@@ -1931,6 +1962,7 @@
 
           if (
             state.isLandscape &&
+            state.xrActive &&
             ws &&
             ws.readyState === WebSocket.OPEN &&
             now - lastAimSent > 80
@@ -1954,6 +1986,7 @@
 
           requestAnimationFrame(loop);
         }
+        setInterval(updateHud, 1000);
         requestAnimationFrame(loop);
       })();
     </script>

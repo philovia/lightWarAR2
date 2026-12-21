@@ -585,6 +585,16 @@ import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.m
   }
 
   function cleanup() {
+    if (
+      !session &&
+      !renderer &&
+      !document.body.classList.contains("xr-active")
+    ) {
+      document.getElementById("lobby").style.display = "flex";
+      startButton.textContent = "JOIN & START IMMERSIVE AR";
+      startButton.disabled = false;
+      return;
+    }
     if (onWeaponChange)
       window.removeEventListener("lightwars:weapon-change", onWeaponChange);
     if (onFireFlash) window.removeEventListener("lightwars:fire", onFireFlash);
@@ -617,37 +627,39 @@ import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.m
     lastHitMatrix = null;
     document.body.classList.remove("xr-active");
     window.dispatchEvent(new Event("lightwars:xr-end"));
+    // The room WebSocket deliberately remains alive; XR lifecycle never owns it.
+    // Consent-based local pose tracking may reacquire camera after XR has ended;
+    // it does not restore camera/gyro gameplay.
     window.LightWarsResumeCamera?.();
-    startButton.textContent = "Start Immersive AR (supported Android devices)";
+    document.getElementById("lobby").style.display = "flex";
+    startButton.textContent = "JOIN & START IMMERSIVE AR";
     startButton.disabled = false;
   }
 
   async function startAR() {
     lobbyError.textContent = "";
-    // Release the fallback getUserMedia stream before the browser starts its
-    // immersive AR camera pipeline. WebXR camera textures are not generally
-    // exposed to ordinary page JavaScript.
-    const cameraVideo = document.getElementById("camera-video");
-    if (cameraVideo?.srcObject) {
-      cameraVideo.srcObject.getTracks().forEach((track) => track.stop());
-      cameraVideo.srcObject = null;
-    }
+    // Mandatory WebXR path: no getUserMedia/canvas/gyro gameplay fallback.
     window.LightWarsPersonTracking?.stop();
     if (!navigator.xr)
       throw new Error(
-        "WebXR is not available in this browser. Use camera and gyro fallback."
+        "Immersive AR is mandatory, but WebXR is unavailable in this browser. Use a supported AR-capable device and browser."
       );
-    const supported = await navigator.xr.isSessionSupported("immersive-ar");
-    if (!supported)
-      throw new Error(
-        "Immersive AR is not supported on this device/browser. Use camera and gyro fallback."
-      );
-
-    session = await navigator.xr.requestSession("immersive-ar", {
-      requiredFeatures: ["hit-test"],
-      optionalFeatures: ["dom-overlay", "local-floor"],
-      domOverlay: { root: document.body },
-    });
+    // Call requestSession directly from the click activation. Awaiting a
+    // separate support probe first can consume transient user activation.
+    try {
+      session = await navigator.xr.requestSession("immersive-ar", {
+        requiredFeatures: ["hit-test"],
+        optionalFeatures: ["dom-overlay", "local-floor"],
+        domOverlay: { root: document.body },
+      });
+    } catch (error) {
+      if (error?.name === "NotSupportedError") {
+        throw new Error(
+          "This device or browser does not support immersive-ar. Gameplay cannot start without a supported WebXR device."
+        );
+      }
+      throw error;
+    }
 
     scene = new THREE.Scene();
     camera = new THREE.PerspectiveCamera();

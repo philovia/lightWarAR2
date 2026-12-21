@@ -22,6 +22,20 @@ const BATTLEFIELD_RADIUS = Math.max(
   3,
   Number(process.env.BATTLEFIELD_RADIUS) || 4
 );
+const WS_HEARTBEAT_INTERVAL_MS = Math.max(
+  5000,
+  Number(process.env.WS_HEARTBEAT_INTERVAL_MS) || 25000
+);
+const WS_HEARTBEAT_TIMEOUT_MS = Math.max(
+  WS_HEARTBEAT_INTERVAL_MS * 2,
+  Number(process.env.WS_HEARTBEAT_TIMEOUT_MS) || 60000
+);
+const PLAYER_RECONNECT_GRACE_MS = Math.max(
+  30000,
+  Math.min(60000, Number(process.env.PLAYER_RECONNECT_GRACE_MS) || 60000)
+);
+const RECONNECT_TOKEN_TTL_MS = 60 * 60 * 1000;
+const SERVER_INSTANCE_ID = crypto.randomBytes(8).toString("hex");
 
 const GUN_SPECS = {
   rifle: {
@@ -81,14 +95,19 @@ let nextId = 1;
 
 app.get("/health", (req, res) => {
   let totalPlayers = 0;
+  let disconnectedPlayers = 0;
   for (const room of rooms.values()) {
     totalPlayers += room.players.size;
+    for (const player of room.players.values())
+      if (!player.ws) disconnectedPlayers += 1;
   }
   res.status(200).json({
     ok: true,
     game: "light-wars-ar",
     rooms: rooms.size,
     players: totalPlayers,
+    disconnectedPlayers,
+    serverInstanceId: SERVER_INSTANCE_ID,
     dbEnabled: db.isDbEnabled(),
   });
 });
@@ -136,10 +155,8 @@ function sanitizeName(name) {
   return clean || "Ranger";
 }
 
-function sanitizeTrackingMode(mode) {
-  if (mode === "webxr-ar") return "webxr-ar";
-  if (mode === "radar") return "radar";
-  return "gyro-fallback";
+function sanitizeTrackingMode() {
+  return "webxr-ar";
 }
 
 function sanitizeGameMode(mode) {
@@ -247,8 +264,14 @@ function broadcastToRoom(roomCode, payloadObj, excludeId = null) {
   if (!room) return;
   const raw = JSON.stringify(payloadObj);
   for (const [peerId, entry] of room.players.entries()) {
-    if (peerId !== excludeId && entry.ws.readyState === WebSocket.OPEN) {
-      entry.ws.send(raw);
+    if (peerId !== excludeId && entry.ws?.readyState === WebSocket.OPEN) {
+      try {
+        entry.ws.send(raw);
+      } catch (error) {
+        console.warn(
+          `[ws] broadcast send failed session=${peerId}: ${error.message}`
+        );
+      }
     }
   }
 }
@@ -308,6 +331,7 @@ function serializeRoster(room) {
     pitch: p.pitch,
     alive: p.alive,
     isHost: room.hostId === p.id,
+    connected: Boolean(p.ws && p.ws.readyState === WebSocket.OPEN),
   }));
 }
 
@@ -360,69 +384,222 @@ async function finishRoomMatch(code, room, winningTeam = null) {
   });
 }
 
-function leaveCurrentRoom(ws) {
-  const roomCode = ws.roomCode;
-  const clientId = ws.clientId;
-  if (!roomCode || !rooms.has(roomCode)) return;
-
+function removePlayerFromRoom(roomCode, clientId, reason = "left") {
   const room = rooms.get(roomCode);
+  if (!room) return;
   const leavingPlayer = room.players.get(clientId);
-  if (leavingPlayer?.respawnTimer) clearTimeout(leavingPlayer.respawnTimer);
-  // Remove any active camera pairing when either session leaves the room.
+  if (!leavingPlayer) return;
+  if (leavingPlayer.reconnectTimer) clearTimeout(leavingPlayer.reconnectTimer);
+  if (leavingPlayer.respawnTimer) clearTimeout(leavingPlayer.respawnTimer);
+
   for (const [targetId, cameraId] of room.activePairs || []) {
     if (targetId === clientId || cameraId === clientId) {
       const counterpartId = targetId === clientId ? cameraId : targetId;
       const counterpart = room.players.get(counterpartId);
-      if (counterpart?.ws.readyState === WebSocket.OPEN) {
-        counterpart.ws.send(
-          JSON.stringify({
-            type: "pairing_revoked",
-            reason: "paired player left the room",
-          })
-        );
+      if (counterpart?.ws?.readyState === WebSocket.OPEN) {
+        try {
+          counterpart.ws.send(
+            JSON.stringify({
+              type: "pairing_revoked",
+              reason: "paired player left the room",
+            })
+          );
+        } catch {}
       }
       room.activePairs.delete(targetId);
     }
   }
-  for (const [code, entry] of room.pairTokens || []) {
-    if (entry.ownerId === clientId) room.pairTokens.delete(code);
+  for (const [token, entry] of room.pairTokens || []) {
+    if (entry.ownerId === clientId) room.pairTokens.delete(token);
   }
   room.players.delete(clientId);
+  console.info(
+    `[room] membership_removed room=${roomCode} session=${clientId} reason=${reason} remaining=${room.players.size}`
+  );
 
   if (room.hostId === clientId) {
-    room.hostId = room.players.keys().next().value || null;
+    const nextHost = Array.from(room.players.values()).find(
+      (player) => player.ws?.readyState === WebSocket.OPEN
+    );
+    room.hostId = nextHost?.id || null;
   }
-
   if (room.players.size === 0) {
     rooms.delete(roomCode);
-  } else {
-    broadcastToRoom(roomCode, {
-      type: "peer_left",
-      id: clientId,
-      name: leavingPlayer ? leavingPlayer.name : "Ranger",
-      hostId: room.hostId,
-      playerCount: room.players.size,
-      roster: serializeRoster(room),
-    });
-    broadcastToRoom(roomCode, {
-      type: "ROOM_INFO",
-      room: roomCode,
-      hostId: room.hostId,
-      count: room.players.size,
-    });
-    if (
-      room.match?.gameMode === "last-player-standing" &&
-      room.players.size > 0
-    ) {
-      const survivors = Array.from(room.players.values()).filter(
-        (player) => player.alive
-      );
-      if (survivors.length <= 1)
-        finishRoomMatch(roomCode, room, survivors[0]?.team || null);
-    }
+    return;
   }
+  broadcastToRoom(roomCode, {
+    type: "peer_left",
+    id: clientId,
+    name: leavingPlayer.name || "Ranger",
+    hostId: room.hostId,
+    playerCount: room.players.size,
+    roster: serializeRoster(room),
+  });
+  broadcastToRoom(roomCode, {
+    type: "ROOM_INFO",
+    room: roomCode,
+    hostId: room.hostId,
+    count: room.players.size,
+  });
+  if (room.match?.gameMode === "last-player-standing") {
+    const survivors = Array.from(room.players.values()).filter(
+      (player) => player.alive
+    );
+    if (survivors.length <= 1)
+      finishRoomMatch(roomCode, room, survivors[0]?.team || null);
+  }
+}
 
+function leaveCurrentRoom(ws) {
+  if (!ws.roomCode) return;
+  const roomCode = ws.roomCode;
+  removePlayerFromRoom(roomCode, ws.clientId, "intentional-rejoin");
   ws.roomCode = null;
+}
+
+function markSocketDisconnected(ws, code, reason) {
+  const roomCode = ws.roomCode;
+  const clientId = ws.clientId;
+  const room = roomCode && rooms.get(roomCode);
+  const player = room?.players.get(clientId);
+  if (!player || player.ws !== ws) return; // stale socket from a replaced connection
+
+  player.ws = null;
+  player.disconnectedAt = Date.now();
+  ws.roomCode = null;
+  console.warn(
+    `[ws] disconnected session=${clientId} room=${roomCode} code=${code} reason=${String(
+      reason || ""
+    ).slice(0, 120)} graceMs=${PLAYER_RECONNECT_GRACE_MS}`
+  );
+
+  if (room.hostId === clientId) {
+    const nextHost = Array.from(room.players.values()).find(
+      (candidate) => candidate.ws?.readyState === WebSocket.OPEN
+    );
+    room.hostId = nextHost?.id || null;
+  }
+  broadcastToRoom(roomCode, {
+    type: "peer_disconnected",
+    id: clientId,
+    name: player.name,
+    hostId: room.hostId,
+    graceMs: PLAYER_RECONNECT_GRACE_MS,
+    roster: serializeRoster(room),
+  });
+
+  if (player.reconnectTimer) clearTimeout(player.reconnectTimer);
+  player.reconnectTimer = setTimeout(() => {
+    const currentRoom = rooms.get(roomCode);
+    const current = currentRoom?.players.get(clientId);
+    if (
+      !current ||
+      current.ws ||
+      current.disconnectedAt !== player.disconnectedAt
+    )
+      return;
+    console.warn(
+      `[ws] reconnect_grace_expired session=${clientId} room=${roomCode}`
+    );
+    removePlayerFromRoom(roomCode, clientId, "reconnect-grace-expired");
+  }, PLAYER_RECONNECT_GRACE_MS);
+  player.reconnectTimer.unref?.();
+}
+
+function createReconnectCredential() {
+  return crypto.randomBytes(32).toString("base64url");
+}
+function hashReconnectCredential(token) {
+  return crypto.createHash("sha256").update(String(token)).digest();
+}
+function validReconnectCredential(player, token) {
+  if (typeof token !== "string" || token.length < 32 || token.length > 128)
+    return false;
+  const candidate = hashReconnectCredential(token);
+  const matches = (stored) =>
+    Boolean(
+      stored &&
+        candidate.length === stored.length &&
+        crypto.timingSafeEqual(candidate, stored)
+    );
+  return (
+    (Date.now() <= (player?.reconnectTokenExpiresAt || 0) &&
+      matches(player?.reconnectTokenHash)) ||
+    (Date.now() <= (player?.previousReconnectTokenUntil || 0) &&
+      matches(player?.previousReconnectTokenHash))
+  );
+}
+
+function buildSessionPayload(
+  roomCode,
+  room,
+  player,
+  reconnectToken,
+  resumed = false
+) {
+  const peers = Array.from(room.players.values())
+    .filter((entry) => entry.id !== player.id)
+    .map((entry) => ({
+      id: entry.id,
+      name: entry.name,
+      team: entry.team,
+      mode: entry.mode,
+      gun: entry.gun,
+      hp: entry.hp,
+      maxHp: entry.maxHp,
+      shield: entry.shield,
+      score: entry.score,
+      kills: entry.kills,
+      deaths: entry.deaths,
+      yaw: entry.yaw,
+      pitch: entry.pitch,
+      color: entry.color,
+      position: { x: entry.x, y: entry.y, z: entry.z },
+      spawnYaw: entry.spawnYaw,
+      aimYaw: entry.spawnYaw + entry.yaw,
+      aimPitch: entry.pitch,
+      alive: entry.alive,
+      connected: Boolean(entry.ws && entry.ws.readyState === WebSocket.OPEN),
+    }));
+  return {
+    type: "joined",
+    resumed,
+    id: player.id,
+    room: roomCode,
+    hostId: room.hostId,
+    playerCount: room.players.size,
+    reconnectToken,
+    serverInstanceId: SERVER_INSTANCE_ID,
+    player: {
+      id: player.id,
+      name: player.name,
+      team: player.team,
+      gun: player.gun,
+      hp: player.hp,
+      maxHp: player.maxHp,
+      shield: player.shield,
+      score: player.score,
+      kills: player.kills,
+      deaths: player.deaths,
+      alive: player.alive,
+      position: { x: player.x, y: player.y, z: player.z },
+      spawnYaw: player.spawnYaw,
+    },
+    peers,
+    roster: serializeRoster(room),
+    match: room.match
+      ? {
+          gameMode: room.match.gameMode,
+          startedAt: room.match.startedAt,
+          durationSec: room.match.durationSec,
+          wave: room.match.wave,
+          wavesCleared: room.match.wavesCleared,
+          teamScores: room.match.teamScores,
+          aiTargets: room.match.aiTargets,
+          finished: room.match.finished,
+        }
+      : null,
+  };
 }
 
 wss.on("connection", (ws) => {
@@ -434,6 +611,14 @@ wss.on("connection", (ws) => {
   ws.lastStateAt = 0;
   ws.pairClaimWindowAt = 0;
   ws.pairClaimCount = 0;
+  ws.lastPongAt = Date.now();
+  ws.on("pong", () => {
+    ws.lastPongAt = Date.now();
+    ws.isAlive = true;
+  });
+  console.info(
+    `[ws] connected session=${ws.clientId} serverInstance=${SERVER_INSTANCE_ID}`
+  );
 
   ws.on("message", async (raw) => {
     const nowForRateLimit = Date.now();
@@ -450,6 +635,116 @@ wss.on("connection", (ws) => {
       return;
     }
     if (!msg || typeof msg.type !== "string") return;
+
+    if (msg.type === "latency_ping") {
+      if (ws.readyState === WebSocket.OPEN)
+        ws.send(
+          JSON.stringify({
+            type: "latency_pong",
+            sentAt: Number(msg.sentAt) || 0,
+          })
+        );
+      return;
+    }
+
+    if (msg.type === "resume") {
+      const roomCode = sanitizeRoom(msg.room);
+      const room = rooms.get(roomCode);
+      const playerId = String(msg.id || "");
+      const player = room?.players.get(playerId);
+      const disconnectedWithinGrace =
+        player &&
+        !player.ws &&
+        player.disconnectedAt &&
+        Date.now() - player.disconnectedAt <= PLAYER_RECONNECT_GRACE_MS;
+      const replacingLiveSocket = player?.ws && player.ws !== ws;
+      if (
+        !room ||
+        !player ||
+        (!disconnectedWithinGrace && !replacingLiveSocket) ||
+        !validReconnectCredential(player, msg.token)
+      ) {
+        if (ws.readyState === WebSocket.OPEN)
+          ws.send(
+            JSON.stringify({
+              type: "session_invalid",
+              reason:
+                "The previous match session is unavailable. The server may have restarted or the recovery window expired.",
+              serverInstanceId: SERVER_INSTANCE_ID,
+            })
+          );
+        console.warn(
+          `[ws] resume_rejected session=${playerId || "unknown"} room=${
+            roomCode || "unknown"
+          }`
+        );
+        return;
+      }
+      if (player.ws === ws && ws.reconnectToken) {
+        ws.send(
+          JSON.stringify(
+            buildSessionPayload(roomCode, room, player, ws.reconnectToken, true)
+          )
+        );
+        return;
+      }
+      if (player.reconnectTimer) clearTimeout(player.reconnectTimer);
+      player.reconnectTimer = null;
+      player.disconnectedAt = null;
+      const previousHostId = room.hostId;
+      const oldSocket = player.ws;
+      if (
+        oldSocket &&
+        oldSocket !== ws &&
+        oldSocket.readyState === WebSocket.OPEN
+      ) {
+        console.warn(
+          `[ws] duplicate_connection_replaced session=${player.id} room=${roomCode}`
+        );
+      }
+      player.ws = ws;
+      ws.clientId = player.id;
+      ws.playerName = player.name;
+      ws.roomCode = roomCode;
+      const nextToken = createReconnectCredential();
+      player.previousReconnectTokenHash = player.reconnectTokenHash;
+      player.previousReconnectTokenUntil = Date.now() + 45000;
+      player.reconnectTokenHash = hashReconnectCredential(nextToken);
+      player.reconnectTokenExpiresAt = Date.now() + RECONNECT_TOKEN_TTL_MS;
+      ws.reconnectToken = nextToken;
+      player.xrActive = Boolean(msg.xrActive);
+      if (!room.hostId) room.hostId = player.id;
+      if (
+        oldSocket &&
+        oldSocket !== ws &&
+        oldSocket.readyState === WebSocket.OPEN
+      ) {
+        oldSocket.reconnectToken = null;
+        oldSocket.close(4001, "Session resumed on another connection");
+      }
+      ws.send(
+        JSON.stringify(
+          buildSessionPayload(roomCode, room, player, nextToken, true)
+        )
+      );
+      broadcastToRoom(
+        roomCode,
+        {
+          type: "peer_reconnected",
+          id: player.id,
+          name: player.name,
+          hostId: room.hostId,
+          roster: serializeRoster(room),
+        },
+        player.id
+      );
+      console.info(
+        `[ws] session_restored session=${
+          player.id
+        } room=${roomCode} hostChanged=${previousHostId !== room.hostId}`
+      );
+      return;
+    }
 
     if (msg.type === "profile_request") {
       const name = sanitizeName(msg.name);
@@ -554,7 +849,7 @@ wss.on("connection", (ws) => {
         return;
       }
       const target = room.players.get(entry.ownerId);
-      if (!target || target.ws.readyState !== WebSocket.OPEN) {
+      if (!target || !target.ws || target.ws.readyState !== WebSocket.OPEN) {
         room.pairTokens.delete(token);
         ws.send(
           JSON.stringify({
@@ -578,7 +873,7 @@ wss.on("connection", (ws) => {
               ? existingCameraId
               : existingTargetId;
           const oldCounterpart = room.players.get(oldCounterpartId);
-          if (oldCounterpart?.ws.readyState === WebSocket.OPEN) {
+          if (oldCounterpart?.ws?.readyState === WebSocket.OPEN) {
             oldCounterpart.ws.send(
               JSON.stringify({
                 type: "pairing_revoked",
@@ -619,7 +914,7 @@ wss.on("connection", (ws) => {
             const counterpartId =
               targetId === ws.clientId ? cameraId : targetId;
             const counterpart = room.players.get(counterpartId);
-            if (counterpart?.ws.readyState === WebSocket.OPEN) {
+            if (counterpart?.ws?.readyState === WebSocket.OPEN) {
               counterpart.ws.send(
                 JSON.stringify({
                   type: "pairing_revoked",
@@ -644,6 +939,40 @@ wss.on("connection", (ws) => {
             message: "Room code must be 3-6 characters.",
           })
         );
+        return;
+      }
+
+      const pData =
+        msg.player && typeof msg.player === "object" ? msg.player : msg;
+      if ((pData.mode || msg.mode) !== "webxr-ar" || pData.xrActive !== true) {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            message:
+              "Immersive AR is required to join gameplay. Camera/gyro fallback modes are disabled.",
+          })
+        );
+        return;
+      }
+
+      const currentRoom = ws.roomCode && rooms.get(ws.roomCode);
+      const currentPlayer = currentRoom?.players.get(ws.clientId);
+      if (currentPlayer?.ws === ws && ws.roomCode === code) {
+        console.warn(
+          `[ws] duplicate_join_ignored session=${ws.clientId} room=${code}`
+        );
+        if (ws.reconnectToken)
+          ws.send(
+            JSON.stringify(
+              buildSessionPayload(
+                code,
+                currentRoom,
+                currentPlayer,
+                ws.reconnectToken,
+                false
+              )
+            )
+          );
         return;
       }
 
@@ -680,8 +1009,6 @@ wss.on("connection", (ws) => {
         return;
       }
 
-      const pData =
-        msg.player && typeof msg.player === "object" ? msg.player : msg;
       const requestedMode = pData.gameMode || msg.gameMode;
       const gameMode = sanitizeGameMode(requestedMode);
       const match = ensureRoomMatchState(room, code, gameMode);
@@ -709,9 +1036,18 @@ wss.on("connection", (ws) => {
       )
         spawnIndex += 1;
       const spawn = createSpawnPosition(spawnIndex, MAX_PLAYERS_PER_ROOM);
+      const reconnectToken = createReconnectCredential();
+      ws.reconnectToken = reconnectToken;
       const playerRecord = {
         spawnIndex,
         ws,
+        reconnectTokenHash: hashReconnectCredential(reconnectToken),
+        reconnectTokenExpiresAt: Date.now() + RECONNECT_TOKEN_TTL_MS,
+        disconnectedAt: null,
+        reconnectTimer: null,
+        xrActive: Boolean(pData.xrActive),
+        previousReconnectTokenHash: null,
+        previousReconnectTokenUntil: 0,
         id: ws.clientId,
         name: ws.playerName,
         team: sanitizeTeam(pData.team, match.gameMode),
@@ -738,64 +1074,14 @@ wss.on("connection", (ws) => {
         lastShotAt: 0,
       };
       room.players.set(ws.clientId, playerRecord);
-
-      const peers = [];
-      for (const [peerId, entry] of room.players.entries()) {
-        if (peerId !== ws.clientId) {
-          peers.push({
-            id: peerId,
-            name: entry.name,
-            team: entry.team,
-            mode: entry.mode,
-            gun: entry.gun,
-            hp: entry.hp,
-            shield: entry.shield,
-            score: entry.score,
-            kills: entry.kills,
-            yaw: entry.yaw,
-            pitch: entry.pitch,
-            color: entry.color,
-            position: { x: entry.x, y: entry.y, z: entry.z },
-            spawnYaw: entry.spawnYaw,
-            aimYaw: entry.spawnYaw + entry.yaw,
-            aimPitch: entry.pitch,
-            alive: entry.alive,
-          });
-        }
-      }
+      console.info(
+        `[room] player_joined room=${code} session=${ws.clientId} name=${playerRecord.name} count=${room.players.size}`
+      );
 
       ws.send(
-        JSON.stringify({
-          type: "joined",
-          id: ws.clientId,
-          room: code,
-          hostId: room.hostId,
-          playerCount: room.players.size,
-          player: {
-            id: playerRecord.id,
-            position: {
-              x: playerRecord.x,
-              y: playerRecord.y,
-              z: playerRecord.z,
-            },
-            spawnYaw: playerRecord.spawnYaw,
-            alive: playerRecord.alive,
-          },
-          battlefield: {
-            radius: BATTLEFIELD_RADIUS,
-            coordinateSystem: "room-local-x-y-z",
-            calibration: "face the battlefield center; use Recenter if needed",
-          },
-          peers,
-          roster: serializeRoster(room),
-          match: {
-            gameMode: match.gameMode,
-            wave: match.wave,
-            wavesCleared: match.wavesCleared,
-            teamScores: match.teamScores,
-            aiTargets: match.aiTargets,
-          },
-        })
+        JSON.stringify(
+          buildSessionPayload(code, room, playerRecord, reconnectToken, false)
+        )
       );
 
       broadcastToRoom(
@@ -851,7 +1137,12 @@ wss.on("connection", (ws) => {
     const room = ws.roomCode && rooms.get(ws.roomCode);
     if (!room) return;
     const self = room.players.get(ws.clientId);
-    if (!self) return;
+    if (!self || self.ws !== ws) return;
+
+    if (msg.type === "xr_presence") {
+      self.xrActive = Boolean(msg.active);
+      return;
+    }
 
     if (msg.type === "mode_select" && room.hostId === ws.clientId) {
       const nextMode = sanitizeGameMode(msg.gameMode);
@@ -899,6 +1190,7 @@ wss.on("connection", (ws) => {
       msg.type === "aim" ||
       msg.type === "PLAYER_AIM"
     ) {
+      if (!self.xrActive) return;
       const pData =
         msg.player && typeof msg.player === "object" ? msg.player : msg;
       const now = Date.now();
@@ -913,7 +1205,8 @@ wss.on("connection", (ws) => {
         ? Math.max(-1.2, Math.min(1.2, pitch))
         : self.pitch;
       self.shield = Boolean(pData.shield) && self.alive;
-      self.mode = sanitizeTrackingMode(pData.mode || self.mode);
+      if (pData.mode && pData.mode !== "webxr-ar") return;
+      self.mode = "webxr-ar";
       // Positions are server-assigned spawn slots. Clients cannot teleport themselves.
       self.aimYaw = self.spawnYaw + self.yaw;
       self.aimPitch = self.pitch;
@@ -958,6 +1251,7 @@ wss.on("connection", (ws) => {
     }
 
     if (msg.type === "shoot" || msg.type === "hit") {
+      if (!self.xrActive) return;
       const match = ensureRoomMatchState(room, ws.roomCode, "ffa");
       if (match.finished || !self.alive) return;
 
@@ -1163,9 +1457,40 @@ wss.on("connection", (ws) => {
     }
   });
 
-  ws.on("close", () => leaveCurrentRoom(ws));
-  ws.on("error", () => leaveCurrentRoom(ws));
+  ws.on("close", (code, reason) =>
+    markSocketDisconnected(ws, code, reason?.toString())
+  );
+  ws.on("error", (error) =>
+    console.warn(
+      `[ws] socket_error session=${ws.clientId} room=${
+        ws.roomCode || "none"
+      }: ${error.message}`
+    )
+  );
 });
+
+const heartbeatTimer = setInterval(() => {
+  const now = Date.now();
+  for (const ws of wss.clients) {
+    if (ws.readyState !== WebSocket.OPEN) continue;
+    if (now - (ws.lastPongAt || now) > WS_HEARTBEAT_TIMEOUT_MS) {
+      console.warn(
+        `[ws] heartbeat_timeout session=${ws.clientId} room=${
+          ws.roomCode || "none"
+        } silentMs=${now - (ws.lastPongAt || now)}`
+      );
+      ws.terminate();
+      continue;
+    }
+    try {
+      ws.ping();
+    } catch (error) {
+      console.warn(`[ws] ping_failed session=${ws.clientId}: ${error.message}`);
+    }
+  }
+}, WS_HEARTBEAT_INTERVAL_MS);
+heartbeatTimer.unref?.();
+wss.on("close", () => clearInterval(heartbeatTimer));
 
 setInterval(() => {
   const now = Date.now();
@@ -1237,7 +1562,10 @@ db.initDb()
   .finally(() => {
     server.listen(PORT, "0.0.0.0", () => {
       console.log(
-        `Light Wars AR multiplayer server listening on 0.0.0.0:${PORT}`
+        `Light Wars AR multiplayer server listening on 0.0.0.0:${PORT} instance=${SERVER_INSTANCE_ID}`
+      );
+      console.log(
+        `[ws] heartbeat=${WS_HEARTBEAT_INTERVAL_MS}ms timeout=${WS_HEARTBEAT_TIMEOUT_MS}ms reconnectGrace=${PLAYER_RECONNECT_GRACE_MS}ms`
       );
     });
   });
