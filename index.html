@@ -329,6 +329,35 @@
       body.xr-active #btn-exit-ar {
         display: block;
       }
+
+      /* Immersive AR tactical HUD */
+      #ar-vitals { display:none; }
+      body.xr-active #ar-vitals { display:flex;position:fixed;z-index:13;left:18px;top:25%;height:190px;align-items:center;gap:8px;pointer-events:none; }
+      body.xr-active .vitals-label { display:flex;flex-direction:column;align-items:center;gap:2px;font-size:10px;color:#fff;text-shadow:0 1px 5px #000; }
+      body.xr-active .vitals-label strong { font-size:15px; }
+      body.xr-active .vitals-track { height:100%;width:12px;border:2px solid rgba(255,255,255,.75);border-radius:10px;background:rgba(10,15,22,.35);overflow:hidden;display:flex;align-items:flex-end; }
+      body.xr-active #ar-hp-fill { width:100%;height:100%;background:linear-gradient(0deg,#22c55e,#a3e635);border-radius:8px;transition:height .2s,background .2s; }
+      body.xr-active .hud-top { top:max(12px,env(safe-area-inset-top));left:14px;right:14px;justify-content:center; }
+      body.xr-active .hud-top > .pill:first-child { background:rgba(7,12,20,.68);border:1px solid rgba(255,255,255,.24);border-radius:24px;padding:8px 18px;text-align:center;box-shadow:0 8px 28px rgba(0,0,0,.22); }
+      body.xr-active .hud-top > .pill:first-child .row:first-child { justify-content:center; }
+      body.xr-active .hud-top > .pill:first-child .row:nth-child(2) { display:none; }
+      body.xr-active #feed { top:62px;left:14px; }
+      body.xr-active #gun-bar { bottom:calc(max(14px,env(safe-area-inset-bottom)) + 92px);left:50%;transform:translateX(-50%);max-width:calc(100vw - 28px);overflow-x:auto;background:rgba(8,13,22,.62);border:1px solid rgba(255,255,255,.2);border-radius:22px;padding:5px;backdrop-filter:blur(14px); }
+      body.xr-active .gun-btn { background:rgba(255,255,255,.08);color:#f8fafc; }
+      body.xr-active .gun-btn[aria-pressed="true"] { background:rgba(255,255,255,.22);border-color:rgba(255,255,255,.72);box-shadow:0 0 16px rgba(255,255,255,.16); }
+      body.xr-active .controls { left:14px;right:14px;bottom:max(14px,env(safe-area-inset-bottom));display:flex;align-items:flex-end;justify-content:space-between;gap:12px;pointer-events:none; }
+      body.xr-active button.ctrl.tactical { pointer-events:auto;width:76px;height:76px;padding:0;border-radius:50%;border:2px solid rgba(255,255,255,.72);color:#fff;background:rgba(18,25,35,.38);backdrop-filter:blur(9px);-webkit-backdrop-filter:blur(9px);box-shadow:0 5px 22px rgba(0,0,0,.18);font-size:12px;letter-spacing:.02em; }
+      body.xr-active .aim-control { margin-right:auto; }
+      body.xr-active .grenade-control { width:64px!important;height:64px!important;font-size:10px!important; }
+      body.xr-active .reload-control { width:70px!important;height:70px!important;font-size:34px!important; }
+      body.xr-active .fire-control { width:104px!important;height:104px!important;background:rgba(18,25,35,.48)!important;border-width:3px!important;font-size:15px!important; }
+      body.xr-active .aim-control[aria-pressed="true"] { background:rgba(34,211,238,.35)!important;border-color:#fff!important; }
+      body.xr-active #hud-alive { display:none; }
+      body.xr-active #btn-exit-ar { top:max(12px,env(safe-area-inset-top));right:14px;background:rgba(7,12,20,.62);border-color:rgba(255,255,255,.4); }
+      body.xr-active #reticle { border-color:rgba(255,255,255,.8); }
+      body.xr-active.aiming #reticle { width:88px;height:88px;border-color:#fff; }
+      body.xr-active .controls button:active { transform:scale(.94); }
+      @media (max-height:420px) { body.xr-active button.ctrl.tactical{width:62px;height:62px;} body.xr-active .fire-control{width:84px!important;height:84px!important;} }
       .rotate-icon {
         width: 68px;
         height: 44px;
@@ -401,6 +430,10 @@
     </div>
 
     <div id="feed"></div>
+    <div id="ar-vitals" aria-label="Player health">
+      <div class="vitals-label"><strong id="ar-hp-value">100</strong><span>HP</span></div>
+      <div class="vitals-track"><div id="ar-hp-fill"></div></div>
+    </div>
 
     <div id="gun-bar" role="group" aria-label="Choose weapon">
       <button
@@ -432,10 +465,11 @@
       </button>
     </div>
 
-    <div class="controls">
-      <button id="btn-reload" class="ctrl" type="button">RELOAD</button>
-      <button id="btn-shield" class="ctrl" type="button">SHIELD</button>
-      <button id="btn-fire" class="ctrl" type="button">FIRE</button>
+    <div class="controls" aria-label="Combat controls">
+      <button id="btn-aim" class="ctrl tactical aim-control" type="button" aria-pressed="false">AIM</button>
+      <button id="btn-grenade" class="ctrl tactical grenade-control" type="button">GRENADE <span id="grenade-count">2</span></button>
+      <button id="btn-reload" class="ctrl tactical reload-control" type="button" aria-label="Reload">↻</button>
+      <button id="btn-fire" class="ctrl tactical fire-control" type="button">FIRE</button>
     </div>
 
     <div id="lobby">
@@ -910,6 +944,15 @@
             1 + state.peers.size
           }P`;
           document.getElementById("hud-hp").textContent = state.hp;
+          const hp = Math.max(0, Math.min(100, Number(state.hp) || 0));
+          document.getElementById("ar-hp-value").textContent = hp;
+          const hpFill = document.getElementById("ar-hp-fill");
+          hpFill.style.height = `${hp}%`;
+          hpFill.style.background = hp > 50
+            ? "linear-gradient(0deg,#16a34a,#a3e635)"
+            : hp > 25
+            ? "linear-gradient(0deg,#d97706,#facc15)"
+            : "linear-gradient(0deg,#be123c,#fb7185)";
           document.getElementById("hud-ammo").textContent = state.reloading
             ? "RLD..."
             : `${state.ammo}/${state.maxAmmo}`;
@@ -1279,18 +1322,30 @@
 
         document.getElementById("btn-reload").addEventListener("click", reload);
         document.getElementById("btn-fire").addEventListener("click", fire);
-        const shieldBtn = document.getElementById("btn-shield");
-        shieldBtn.addEventListener("pointerdown", () => {
-          if (!state.isLandscape) return;
-          state.shield = true;
-          shieldBtn.style.outline = "2px solid #fff";
+        const aimBtn = document.getElementById("btn-aim");
+        aimBtn.addEventListener("click", () => {
+          const enabled = aimBtn.getAttribute("aria-pressed") !== "true";
+          aimBtn.setAttribute("aria-pressed", String(enabled));
+          document.body.classList.toggle("aiming", enabled);
+          pushFeed(enabled ? "Aiming mode enabled" : "Aiming mode disabled");
         });
-        const releaseShield = () => {
-          state.shield = false;
-          shieldBtn.style.outline = "none";
-        };
-        addEventListener("pointerup", releaseShield);
-        addEventListener("pointercancel", releaseShield);
+        let grenades = 2;
+        const grenadeBtn = document.getElementById("btn-grenade");
+        grenadeBtn.addEventListener("click", () => {
+          if (!state.isLandscape || !state.alive || grenades <= 0) return;
+          grenades -= 1;
+          document.getElementById("grenade-count").textContent = String(grenades);
+          window.dispatchEvent(new CustomEvent("lightwars:grenade", {
+            detail: { yaw: state.yaw, pitch: state.pitch }
+          }));
+          pushFeed("Grenade deployed");
+          setTimeout(() => {
+            grenades = Math.min(2, grenades + 1);
+            document.getElementById("grenade-count").textContent = String(grenades);
+          }, 9000);
+        });
+        // Shield remains part of the synchronized player state; the AR HUD
+        // dedicates the former shield slot to the grenade control.
 
         document
           .getElementById("btn-recenter")

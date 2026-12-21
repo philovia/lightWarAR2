@@ -429,6 +429,56 @@ import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.m
     const rail = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.025, 0.16), trim);
     rail.position.set(0, 0.065, -0.02);
     weaponModel.add(rail);
+    // Angular bullpup receiver, stock, optic hood, magazine and side rails.
+    const stock = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.13, 0.2), dark);
+    stock.position.set(0, -0.005, 0.22);
+    weaponModel.add(stock);
+    const handguard = new THREE.Mesh(
+      new THREE.BoxGeometry(0.145, 0.09, 0.28),
+      dark
+    );
+    handguard.position.set(0, -0.005, -0.28);
+    weaponModel.add(handguard);
+    const magazine = new THREE.Mesh(
+      new THREE.BoxGeometry(0.105, 0.19, 0.13),
+      dark
+    );
+    magazine.position.set(0.015, -0.145, 0.015);
+    magazine.rotation.x = -0.12;
+    weaponModel.add(magazine);
+    const opticBase = new THREE.Mesh(
+      new THREE.BoxGeometry(0.115, 0.045, 0.13),
+      trim
+    );
+    opticBase.position.set(0, 0.105, -0.045);
+    weaponModel.add(opticBase);
+    const optic = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.14, 0.2), dark);
+    optic.position.set(0, 0.19, -0.045);
+    weaponModel.add(optic);
+    const opticWindow = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.105, 0.09),
+      new THREE.MeshBasicMaterial({
+        color: 0x7dd3fc,
+        transparent: true,
+        opacity: 0.48,
+        side: THREE.DoubleSide,
+      })
+    );
+    opticWindow.position.set(0, 0.19, -0.148);
+    weaponModel.add(opticWindow);
+    const muzzle = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.038, 0.045, 0.1, 12),
+      trim
+    );
+    muzzle.rotation.x = Math.PI / 2;
+    muzzle.position.set(0, 0.012, -0.49);
+    weaponModel.add(muzzle);
+    const sidePanel = new THREE.Mesh(
+      new THREE.BoxGeometry(0.018, 0.07, 0.2),
+      trim
+    );
+    sidePanel.position.set(-0.095, 0.005, -0.18);
+    weaponModel.add(sidePanel);
     const glowMaterial = new THREE.MeshStandardMaterial({
       color: 0x38bdf8,
       emissive: 0x0e7490,
@@ -456,10 +506,89 @@ import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.m
     return { glowMaterial };
   }
 
+  function launchGrenade(event) {
+    if (!session || !scene || !camera) return;
+    const grenade = new THREE.Group();
+    const shell = new THREE.Mesh(
+      new THREE.SphereGeometry(0.055, 12, 10),
+      new THREE.MeshStandardMaterial({
+        color: 0x263445,
+        metalness: 0.78,
+        roughness: 0.3,
+      })
+    );
+    grenade.add(shell);
+    const band = new THREE.Mesh(
+      new THREE.TorusGeometry(0.045, 0.009, 6, 16),
+      new THREE.MeshStandardMaterial({
+        color: 0xfbbf24,
+        metalness: 0.45,
+        emissive: 0x854d0e,
+      })
+    );
+    band.rotation.x = Math.PI / 2;
+    grenade.add(band);
+    const cameraWorld = renderer.xr.getCamera(camera);
+    const origin = new THREE.Vector3();
+    const direction = new THREE.Vector3();
+    cameraWorld.getWorldPosition(origin);
+    cameraWorld.getWorldDirection(direction);
+    grenade.position.copy(origin).add(direction.clone().multiplyScalar(0.28));
+    scene.add(grenade);
+    const start = performance.now();
+    const startPos = grenade.position.clone();
+    const velocity = direction
+      .multiplyScalar(2.8)
+      .add(new THREE.Vector3(0, 1.2, 0));
+    const animateGrenade = () => {
+      if (!scene || !grenade.parent) return;
+      const t = (performance.now() - start) / 1000;
+      grenade.position.copy(startPos).addScaledVector(velocity, t);
+      grenade.position.y -= 2.8 * t * t;
+      grenade.rotation.x += 0.12;
+      if (t < 1.05) {
+        requestAnimationFrame(animateGrenade);
+        return;
+      }
+      const blast = new THREE.Mesh(
+        new THREE.SphereGeometry(0.12, 16, 12),
+        new THREE.MeshBasicMaterial({
+          color: 0xffa62b,
+          transparent: true,
+          opacity: 0.8,
+          wireframe: true,
+        })
+      );
+      blast.position.copy(grenade.position);
+      scene.add(blast);
+      scene.remove(grenade);
+      grenade.traverse((o) => {
+        o.geometry?.dispose();
+        if (o.material) o.material.dispose();
+      });
+      const blastAt = performance.now();
+      const pulse = () => {
+        if (!scene || !blast.parent) return;
+        const age = (performance.now() - blastAt) / 420;
+        blast.scale.setScalar(1 + age * 18);
+        blast.material.opacity = Math.max(0, 0.8 * (1 - age));
+        if (age < 1) requestAnimationFrame(pulse);
+        else {
+          scene.remove(blast);
+          blast.geometry.dispose();
+          blast.material.dispose();
+        }
+      };
+      pulse();
+    };
+    requestAnimationFrame(animateGrenade);
+  }
+
   function cleanup() {
     if (onWeaponChange)
       window.removeEventListener("lightwars:weapon-change", onWeaponChange);
     if (onFireFlash) window.removeEventListener("lightwars:fire", onFireFlash);
+    window.removeEventListener("lightwars:grenade", launchGrenade);
     onWeaponChange = onFireFlash = null;
     weaponGlowMaterial = null;
     if (renderer) {
@@ -609,6 +738,7 @@ import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.m
     };
     window.addEventListener("lightwars:weapon-change", onWeaponChange);
     window.addEventListener("lightwars:fire", onFireFlash);
+    window.addEventListener("lightwars:grenade", launchGrenade);
     startButton.textContent = "Exit Immersive AR";
     startButton.disabled = false;
     window.LightWarsConnect?.();
