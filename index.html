@@ -939,7 +939,9 @@
             state.reloadTimer = null;
           }
           selGunEl.value = spec.key;
-          document.querySelectorAll(".gun-btn").forEach((btn) => {
+          window.LightWarsGetSelectedGun = () => state.gun;
+
+        document.querySelectorAll(".gun-btn").forEach((btn) => {
             btn.setAttribute(
               "aria-pressed",
               String(btn.dataset.gun === spec.key)
@@ -1449,11 +1451,13 @@
           const spec = GUNS[state.gun] || GUNS.rifle;
           state.reloading = true;
           playReloadSound();
+          window.dispatchEvent(new CustomEvent("lightwars:reload", { detail: { gun: spec.key } }));
           updateHud();
           state.reloadTimer = setTimeout(() => {
             state.ammo = spec.mag;
             state.reloading = false;
             state.reloadTimer = null;
+            window.dispatchEvent(new CustomEvent("lightwars:reload-complete", { detail: { gun: spec.key } }));
             updateHud();
           }, spec.reloadMs);
         }
