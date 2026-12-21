@@ -617,12 +617,22 @@ import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.m
     lastHitMatrix = null;
     document.body.classList.remove("xr-active");
     window.dispatchEvent(new Event("lightwars:xr-end"));
+    window.LightWarsResumeCamera?.();
     startButton.textContent = "Start Immersive AR (supported Android devices)";
     startButton.disabled = false;
   }
 
   async function startAR() {
     lobbyError.textContent = "";
+    // Release the fallback getUserMedia stream before the browser starts its
+    // immersive AR camera pipeline. WebXR camera textures are not generally
+    // exposed to ordinary page JavaScript.
+    const cameraVideo = document.getElementById("camera-video");
+    if (cameraVideo?.srcObject) {
+      cameraVideo.srcObject.getTracks().forEach((track) => track.stop());
+      cameraVideo.srcObject = null;
+    }
+    window.LightWarsPersonTracking?.stop();
     if (!navigator.xr)
       throw new Error(
         "WebXR is not available in this browser. Use camera and gyro fallback."

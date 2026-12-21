@@ -127,3 +127,63 @@ PvP shots are now resolved on the server against multiple humanoid hit volumes r
 The WebXR hologram now includes legs and a visible phone prop. A confirmed hit briefly flashes the opponent hologram; an eliminated opponent remains visible and falls into a downed pose until respawn. The Canvas fallback also draws the held-phone prop. Hit notifications identify the struck body area and HP damage.
 
 This is virtual hit-volume collision, not physical-body recognition or camera-based real-world tracking.
+
+## Local camera-based body tracking (incremental upgrade)
+
+The optional `person-tracking.js` module uses MediaPipe Tasks Vision Pose Landmarker
+in the browser. Players must explicitly enable the body-tracking consent checkbox in the lobby; camera access for the existing game view does not automatically enable pose inference. It processes the existing `#camera-video` stream locally, detects
+up to four poses, and renders a cyan/teal skeletal hologram only after a player
+session has been explicitly paired. Raw camera frames and pose landmarks are not
+sent to the server or persisted.
+
+### Pairing workflow
+
+1. Both participants join the same room.
+2. The player who will be recognized physically taps **MY CODE** on their device.
+   The server issues a one-time, room-scoped six-digit pairing token that expires
+   after 60 seconds.
+3. The camera owner enters the code and taps **PAIR**.
+4. The server verifies both WebSocket sessions are members of the same room and
+   returns the target's server-issued session ID and current game metadata.
+5. The camera owner selects the matching detected person. Only that local pose
+   receives the callsign/HP overlay.
+6. Either participant can revoke the association; disconnecting either session
+   also invalidates the pairing.
+
+This is explicit session pairing, not account authentication. Callsigns and
+WebSocket sessions in the baseline are not durable authenticated identities.
+The pairing mechanism prevents arbitrary local pose-to-player assignment without
+a same-room, short-lived server-issued token, but it is not a replacement for
+an account/login system or a complete anti-cheat system.
+
+### Camera, depth, and WebXR limitations
+
+- Pose inference runs in the page's camera fallback mode and is capped at an
+  adaptive-friendly 9 inference frames per second, with up to four detected poses.
+- MediaPipe Pose Landmarker supplies normalized 2D image landmarks. The overlay
+  is therefore a screen-space skeleton, not a measured 3D body mesh.
+- This implementation does not claim physical depth, room-scale coordinates,
+  occlusion, shared anchors, or real-world hit registration.
+- Generic WebXR immersive AR does not expose camera frames to ordinary page
+  JavaScript on all browsers. Before entering immersive AR, the fallback camera
+  stream is stopped to avoid competing camera ownership. Pose tracking pauses
+  during immersive WebXR and the camera fallback resumes after XR ends.
+- A browser/device-specific WebXR camera access extension would require a
+  separately tested adapter; it is not assumed here.
+- If GPU model initialization fails, the module retries with CPU. If model
+  loading or camera permission fails, the existing virtual game remains usable.
+
+### Runtime dependencies
+
+The pose module loads MediaPipe Tasks Vision and the Pose Landmarker model from
+jsDelivr and Google-hosted model assets at runtime. A production deployment
+should pin and self-host these assets if offline availability, supply-chain
+control, or strict CSP requirements apply.
+
+### Verification
+
+Run `npm install` and `npm run check`. Syntax checks validate JavaScript parsing
+only. They do not validate browser camera permissions, model download/CORS,
+GPU delegate compatibility, WebXR camera behavior, real-world pose quality,
+pairing under network failure, or mobile frame rate. Those require HTTPS browser
+and physical-device testing.

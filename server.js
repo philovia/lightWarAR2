@@ -1,4 +1,5 @@
 const path = require("path");
+const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
 const express = require("express");
@@ -367,6 +368,25 @@ function leaveCurrentRoom(ws) {
   const room = rooms.get(roomCode);
   const leavingPlayer = room.players.get(clientId);
   if (leavingPlayer?.respawnTimer) clearTimeout(leavingPlayer.respawnTimer);
+  // Remove any active camera pairing when either session leaves the room.
+  for (const [targetId, cameraId] of room.activePairs || []) {
+    if (targetId === clientId || cameraId === clientId) {
+      const counterpartId = targetId === clientId ? cameraId : targetId;
+      const counterpart = room.players.get(counterpartId);
+      if (counterpart?.ws.readyState === WebSocket.OPEN) {
+        counterpart.ws.send(
+          JSON.stringify({
+            type: "pairing_revoked",
+            reason: "paired player left the room",
+          })
+        );
+      }
+      room.activePairs.delete(targetId);
+    }
+  }
+  for (const [code, entry] of room.pairTokens || []) {
+    if (entry.ownerId === clientId) room.pairTokens.delete(code);
+  }
   room.players.delete(clientId);
 
   if (room.hostId === clientId) {
@@ -412,6 +432,8 @@ wss.on("connection", (ws) => {
   ws.messageWindowAt = Date.now();
   ws.messageCount = 0;
   ws.lastStateAt = 0;
+  ws.pairClaimWindowAt = 0;
+  ws.pairClaimCount = 0;
 
   ws.on("message", async (raw) => {
     const nowForRateLimit = Date.now();
@@ -456,6 +478,163 @@ wss.on("connection", (ws) => {
       return;
     }
 
+    if (msg.type === "pairing_create") {
+      const room = ws.roomCode && rooms.get(ws.roomCode);
+      if (!room || !room.players.has(ws.clientId)) {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            message: "Join a room before creating a pairing code.",
+          })
+        );
+        return;
+      }
+      // One-time room-scoped consent code. It expires after 60 seconds and is
+      // bound to the server-issued player session that generated it.
+      for (const [code, entry] of room.pairTokens) {
+        if (entry.ownerId === ws.clientId || entry.expiresAt <= Date.now())
+          room.pairTokens.delete(code);
+      }
+      let token;
+      do {
+        token = String(crypto.randomInt(100000, 1000000));
+      } while (room.pairTokens.has(token));
+      room.pairTokens.set(token, {
+        ownerId: ws.clientId,
+        expiresAt: Date.now() + 60000,
+      });
+      ws.send(
+        JSON.stringify({ type: "pairing_code", token, expiresInMs: 60000 })
+      );
+      return;
+    }
+
+    if (msg.type === "pairing_claim") {
+      if (Date.now() - ws.pairClaimWindowAt >= 60000) {
+        ws.pairClaimWindowAt = Date.now();
+        ws.pairClaimCount = 0;
+      }
+      ws.pairClaimCount += 1;
+      if (ws.pairClaimCount > 5) {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            message:
+              "Too many pairing attempts. Wait one minute before trying again.",
+          })
+        );
+        return;
+      }
+      const room = ws.roomCode && rooms.get(ws.roomCode);
+      const token = String(msg.token || "");
+      const entry = room?.pairTokens.get(token);
+      if (
+        !room ||
+        !/^\d{6}$/.test(token) ||
+        !entry ||
+        entry.expiresAt <= Date.now()
+      ) {
+        room?.pairTokens.delete(token);
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            message:
+              "Pairing code is invalid or expired. Ask the player to generate a new code.",
+          })
+        );
+        return;
+      }
+      if (entry.ownerId === ws.clientId) {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            message: "You cannot pair your own camera session.",
+          })
+        );
+        return;
+      }
+      const target = room.players.get(entry.ownerId);
+      if (!target || target.ws.readyState !== WebSocket.OPEN) {
+        room.pairTokens.delete(token);
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            message:
+              "The player who generated this code is no longer in the room.",
+          })
+        );
+        return;
+      }
+      room.pairTokens.delete(token);
+      room.activePairs ||= new Map();
+      // Enforce one camera association per player and one paired player per camera.
+      for (const [existingTargetId, existingCameraId] of room.activePairs) {
+        if (
+          existingTargetId === target.id ||
+          existingCameraId === ws.clientId
+        ) {
+          const oldCounterpartId =
+            existingTargetId === target.id
+              ? existingCameraId
+              : existingTargetId;
+          const oldCounterpart = room.players.get(oldCounterpartId);
+          if (oldCounterpart?.ws.readyState === WebSocket.OPEN) {
+            oldCounterpart.ws.send(
+              JSON.stringify({
+                type: "pairing_revoked",
+                reason: "replaced by a new pairing",
+              })
+            );
+          }
+          room.activePairs.delete(existingTargetId);
+        }
+      }
+      room.activePairs.set(target.id, ws.clientId);
+      ws.send(
+        JSON.stringify({
+          type: "pairing_verified",
+          player: {
+            id: target.id,
+            name: target.name,
+            team: target.team,
+            hp: target.hp,
+            maxHp: target.maxHp,
+          },
+        })
+      );
+      target.ws.send(
+        JSON.stringify({ type: "pairing_claimed", by: ws.playerName })
+      );
+      return;
+    }
+
+    if (msg.type === "pairing_revoke") {
+      const room = ws.roomCode && rooms.get(ws.roomCode);
+      if (room) {
+        for (const [code, entry] of room.pairTokens) {
+          if (entry.ownerId === ws.clientId) room.pairTokens.delete(code);
+        }
+        for (const [targetId, cameraId] of room.activePairs || []) {
+          if (targetId === ws.clientId || cameraId === ws.clientId) {
+            const counterpartId =
+              targetId === ws.clientId ? cameraId : targetId;
+            const counterpart = room.players.get(counterpartId);
+            if (counterpart?.ws.readyState === WebSocket.OPEN) {
+              counterpart.ws.send(
+                JSON.stringify({
+                  type: "pairing_revoked",
+                  reason: "participant revoked pairing",
+                })
+              );
+            }
+            room.activePairs.delete(targetId);
+          }
+        }
+      }
+      ws.send(JSON.stringify({ type: "pairing_revoked" }));
+      return;
+    }
+
     if (msg.type === "join" || msg.type === "JOIN") {
       const code = sanitizeRoom(msg.room);
       if (!code || code.length < 3) {
@@ -484,6 +663,8 @@ wss.on("connection", (ws) => {
         rooms.set(code, {
           hostId: ws.clientId,
           players: new Map(),
+          pairTokens: new Map(),
+          activePairs: new Map(),
           match: null,
         });
       }

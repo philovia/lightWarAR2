@@ -5,7 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && node --check db.js"
+    "check": "node --check server.js && node --check db.js && cp webxr-ar.js /tmp/light-wars-webxr-check.mjs && node --check /tmp/light-wars-webxr-check.mjs && cp person-tracking.js /tmp/light-wars-tracking-check.mjs && node --check /tmp/light-wars-tracking-check.mjs"
   },
   "dependencies": {
     "express": "^4.21.2",

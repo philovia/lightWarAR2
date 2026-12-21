@@ -365,6 +365,22 @@
         border-radius: 10px;
         box-shadow: 0 0 24px rgba(34, 211, 238, 0.35);
       }
+
+      #pose-overlay { position:fixed;inset:0;width:100%;height:100%;z-index:7;pointer-events:none; }
+      #tracking-panel { position:fixed;left:12px;bottom:calc(max(12px,env(safe-area-inset-bottom)) + 170px);z-index:18;
+        width:min(330px,calc(100vw - 24px));padding:10px 12px;border:1px solid rgba(34,211,238,.55);
+        border-radius:12px;background:rgba(4,12,24,.78);backdrop-filter:blur(12px);font-size:11px; }
+      #tracking-panel strong { color:#67e8f9; }
+      #tracking-panel .tracking-row { display:flex;align-items:center;gap:6px;margin-top:6px; }
+      #tracking-panel input { margin:0;min-width:0;flex:1;padding:8px;font-size:12px; }
+      #tracking-panel button { border:1px solid rgba(34,211,238,.55);border-radius:8px;padding:7px 9px;
+        background:rgba(8,145,178,.25);color:#e0f2fe;font-size:10px;font-weight:800; }
+      #tracking-status { color:#bae6fd;line-height:1.4; }
+      #detected-people { display:flex;gap:5px;flex-wrap:wrap;margin-top:6px; }
+      #detected-people button { background:rgba(34,211,238,.14); }
+      #tracking-panel .danger { border-color:rgba(251,113,133,.6);background:rgba(159,18,57,.25); }
+      body.xr-active #tracking-panel, body.xr-active #pose-overlay { display:none; }
+      @media (max-height:420px) { #tracking-panel { bottom:calc(max(8px,env(safe-area-inset-bottom)) + 126px);padding:7px 9px; } }
     </style>
   </head>
   <body>
@@ -393,6 +409,22 @@
 
     <video id="camera-video" playsinline muted autoplay></video>
     <canvas id="ar-canvas"></canvas>
+    <canvas id="pose-overlay" aria-hidden="true"></canvas>
+
+    <section id="tracking-panel" aria-label="Local body tracking and pairing">
+      <div><strong>BODY TRACKING</strong> <span id="tracking-status">Camera tracking is off.</span></div>
+      <div class="tracking-row">
+        <input id="pair-code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit player code" aria-label="Pairing code" />
+        <button id="btn-claim-pair" type="button">PAIR</button>
+        <button id="btn-create-pair" type="button">MY CODE</button>
+      </div>
+      <div id="pair-code-display" aria-live="polite"></div>
+      <div id="detected-people" aria-label="Detected people"></div>
+      <div class="tracking-row">
+        <button id="btn-stop-tracking" class="danger" type="button">STOP TRACKING</button>
+      </div>
+      <div class="muted" style="margin:6px 0 0">Pose processing stays on this device. Pair only a consenting player in this room. Unpaired people receive no game overlay.</div>
+    </section>
     <div id="hit-flash"></div>
     <div id="reticle"></div>
     <button id="btn-exit-ar" type="button">EXIT AR</button>
@@ -526,6 +558,10 @@
           <label for="inp-relay">Relay (optional)</label>
           <input id="inp-relay" placeholder="wss://host.up.railway.app" />
         </div>
+        <label style="display:flex;align-items:flex-start;gap:8px;text-transform:none;letter-spacing:0;color:#cbd5e1;font-size:11px;line-height:1.4;margin:4px 0 12px">
+          <input id="consent-body-tracking" type="checkbox" style="width:16px;height:16px;min-width:16px;margin:1px 0 0;accent-color:#22d3ee" />
+          I consent to local body-pose tracking for paired players. Camera frames and pose landmarks stay on this device.
+        </label>
         <button id="btn-join" class="primary" type="button">
           Enable Camera & Join Room
         </button>
@@ -996,6 +1032,15 @@
               audio: false,
             });
             videoEl.srcObject = stream;
+            await videoEl.play().catch(() => {});
+          }
+          if (document.getElementById("consent-body-tracking").checked) {
+            window.LightWarsPersonTracking?.start(videoEl).catch((trackingError) => {
+              const status = document.getElementById("tracking-status");
+              if (status) status.textContent = trackingError.message || "Pose tracking unavailable; game remains playable.";
+            });
+          } else {
+            document.getElementById("tracking-status").textContent = "Camera available for game view; body tracking consent is off.";
           }
 
           if (
@@ -1009,6 +1054,104 @@
             }
           }
         }
+
+
+        // Room-scoped explicit pairing: the player in view creates a short-lived code;
+        // the camera owner claims it, then manually selects the detected body.
+        let verifiedPairCandidate = null;
+        document.getElementById("btn-create-pair").addEventListener("click", () => {
+          if (!ws || ws.readyState !== WebSocket.OPEN || !state.id) {
+            document.getElementById("tracking-status").textContent = "Join a room before creating a pairing code.";
+            return;
+          }
+          ws.send(JSON.stringify({ type: "pairing_create" }));
+        });
+        document.getElementById("btn-claim-pair").addEventListener("click", () => {
+          const code = document.getElementById("pair-code-input").value.trim();
+          if (!/^\d{6}$/.test(code) || !ws || ws.readyState !== WebSocket.OPEN) {
+            document.getElementById("tracking-status").textContent = "Enter a valid 6-digit code after joining a room.";
+            return;
+          }
+          ws.send(JSON.stringify({ type: "pairing_claim", token: code }));
+        });
+        document.getElementById("btn-stop-tracking").addEventListener("click", () => {
+          window.LightWarsPersonTracking?.stop();
+          verifiedPairCandidate = null;
+          document.getElementById("detected-people").replaceChildren();
+          document.getElementById("tracking-status").textContent = "Tracking stopped. No camera pose overlays are active.";
+          ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "pairing_revoke" }));
+        });
+        window.addEventListener("lightwars:pose-detections", (event) => {
+          const detections = event.detail?.detections || [];
+          const list = document.getElementById("detected-people");
+          if (!list) return;
+          if (!detections.length) {
+            list.replaceChildren();
+            list.dataset.count = "0";
+            return;
+          }
+          if (!verifiedPairCandidate) {
+            if (list.dataset.count !== `hint-${detections.length}`) {
+              list.replaceChildren();
+              const hint = document.createElement("span");
+              hint.textContent = `${detections.length} person(s) detected locally · pair a registered player to show an overlay.`;
+              list.append(hint);
+              list.dataset.count = `hint-${detections.length}`;
+            }
+            return;
+          }
+          const detectionSignature = detections.map((d) => d.id).join("|");
+          if (list.dataset.count !== `select-${detectionSignature}`) {
+            list.replaceChildren();
+            detections.forEach((detection, index) => {
+              const button = document.createElement("button");
+              button.type = "button";
+              button.textContent = `Select person ${index + 1}`;
+              button.addEventListener("click", () => {
+                const pairedPlayer = verifiedPairCandidate;
+                if (window.LightWarsPersonTracking?.pairDetection(detection.id, pairedPlayer)) {
+                  document.getElementById("tracking-status").textContent =
+                    `${pairedPlayer.name} paired · local tracking active.`;
+                  verifiedPairCandidate = null;
+                  list.replaceChildren();
+                  list.dataset.count = "paired";
+                }
+              });
+              list.append(button);
+            });
+            list.dataset.count = `select-${detectionSignature}`;
+          }
+        });
+
+        document.getElementById("consent-body-tracking").addEventListener("change", async (event) => {
+          if (!event.target.checked) {
+            window.LightWarsPersonTracking?.stop();
+            window.LightWarsPersonTracking?.unpairAll();
+            document.getElementById("tracking-status").textContent = "Body tracking consent disabled.";
+            return;
+          }
+          if (videoEl.srcObject && !state.xrActive) {
+            try { await window.LightWarsPersonTracking?.start(videoEl); }
+            catch (error) { document.getElementById("tracking-status").textContent = error.message || "Tracking unavailable."; }
+          }
+        });
+
+        window.LightWarsResumeCamera = async () => {
+          if (!navigator.mediaDevices?.getUserMedia || videoEl.srcObject) return;
+          try {
+            const stream = await navigator.mediaDevices.getUserMedia({
+              video: { facingMode: { ideal: "environment" } }, audio: false
+            });
+            videoEl.srcObject = stream;
+            await videoEl.play().catch(() => {});
+            if (document.getElementById("consent-body-tracking").checked) {
+              await window.LightWarsPersonTracking?.start(videoEl);
+            }
+          } catch (error) {
+            document.getElementById("tracking-status").textContent =
+              `Camera fallback unavailable: ${error.message || error}`;
+          }
+        };
 
         addEventListener(
           "deviceorientation",
@@ -1060,7 +1203,18 @@
             } catch {
               return;
             }
-            if (msg.type === "joined") {
+
+            if (msg.type === "pairing_code") {
+              document.getElementById("pair-code-display").textContent = `Show this code to the camera player: ${msg.token} (expires in 60s)`;
+              document.getElementById("tracking-status").textContent = "Pairing code generated. Share it only with the player pairing you.";
+            } else if (msg.type === "pairing_verified") {
+              verifiedPairCandidate = { id: msg.player.id, name: msg.player.name, team: msg.player.team, hp: msg.player.hp, maxHp: msg.player.maxHp };
+              document.getElementById("tracking-status").textContent = `${msg.player.name} verified in this room. Select their detected body.`;
+            } else if (msg.type === "pairing_revoked") {
+              verifiedPairCandidate = null;
+              window.LightWarsPersonTracking?.unpairAll();
+              document.getElementById("tracking-status").textContent = "Player pairing revoked.";
+            } else if (msg.type === "joined") {
               state.id = msg.id;
               state.hostId = msg.hostId;
               state.spawnYaw = Number(msg.player?.spawnYaw) || 0;
@@ -1091,6 +1245,9 @@
               const p = msg.player || msg;
               if (!p || p.id === state.id) return;
               state.peers.set(p.id, { ...(state.peers.get(p.id) || {}), ...p });
+              window.LightWarsPersonTracking?.updatePlayer(p);
+            } else if (msg.type === "pairing_claimed") {
+              document.getElementById("tracking-status").textContent = `Pairing code claimed by ${msg.by}.`;
             } else if (msg.type === "shot") {
               spawnTracerBurst(msg.gun || "rifle", msg.yaw, msg.pitch, true);
               playRealGunSound(msg.gun || "rifle");
@@ -1134,6 +1291,7 @@
                 peer.hp = msg.hp;
                 peer.shield = msg.shield;
                 if (msg.eliminated) peer.alive = false;
+                window.LightWarsPersonTracking?.updatePlayer(peer);
               }
               updateHud();
             } else if (msg.type === "PLAYER_ELIMINATED") {
@@ -1799,6 +1957,7 @@
         requestAnimationFrame(loop);
       })();
     </script>
+    <script type="module" src="/person-tracking.js"></script>
     <script type="module" src="/webxr-ar.js"></script>
   </body>
 </html>
